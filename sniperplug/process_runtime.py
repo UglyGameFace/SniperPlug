@@ -46,11 +46,13 @@ REMOTE_DATABASE_ENV_NAMES = (
 class ProcessIsolatedSniperPlugBot(SniperPlugBot):
     """Canonical bot runtime with one authoritative production database file.
 
-    Turso remains supported for backwards compatibility. When production runs on
-    local SQLite, optional HP and Target workers execute inside this same
-    Discloud application. Each worker opens its own SQLite connection to the
-    same WAL-backed file, avoiding cross-coroutine transaction ownership while
-    preserving one durable source of truth and one Discord publisher.
+    Turso remains supported for backwards compatibility. Optional workers can
+    execute inside this same Discloud application: the HP watcher runs against
+    either runtime backend (local SQLite or process-isolated Turso), while the
+    Target watcher and the picture reader remain local-SQLite only. Each worker
+    opens its own database connection through the shared runtime factory,
+    avoiding cross-coroutine transaction ownership while preserving one
+    durable source of truth and one Discord publisher.
     """
 
     def __init__(self, settings: Settings):
@@ -82,18 +84,26 @@ class ProcessIsolatedSniperPlugBot(SniperPlugBot):
         reader_enabled = env_enabled(EMBED_READER_ENV, default=False)
         backend = str(getattr(self.db, "backend", "unknown") or "unknown")
 
-        if hp_enabled or target_enabled or reader_enabled:
+        if target_enabled or reader_enabled:
             if not self._local_sqlite_mode:
                 raise RuntimeError(
-                    "Embedded HP/Target watchers require SNIPERPLUG_LOCAL_SQLITE=true."
+                    "Embedded Target watcher and picture reader require "
+                    "SNIPERPLUG_LOCAL_SQLITE=true."
                 )
             _assert_remote_database_env_absent()
             if backend != "sqlite":
                 raise RuntimeError(
-                    "Embedded HP/Target watchers require SniperPlug's local SQLite backend. "
-                    "Remove TURSO_DATABASE_URL/TURSO_AUTH_TOKEN (and LIBSQL_URL/"
-                    "LIBSQL_AUTH_TOKEN) before enabling embedded watchers."
+                    "Embedded Target watcher and picture reader require SniperPlug's "
+                    "local SQLite backend. Remove TURSO_DATABASE_URL/TURSO_AUTH_TOKEN "
+                    "(and LIBSQL_URL/LIBSQL_AUTH_TOKEN) before enabling them."
                 )
+
+        if hp_enabled and backend not in ("sqlite", "turso-process-isolated"):
+            raise RuntimeError(
+                "Embedded HP watcher requires SniperPlug's local SQLite or "
+                f"process-isolated Turso backend; got backend={backend!r}. "
+                "Configure one of those backends before enabling it."
+            )
 
         if backend == "sqlite":
             interval_hours = _positive_float_env(SQLITE_BACKUP_INTERVAL_HOURS_ENV, 6.0)
@@ -122,7 +132,8 @@ class ProcessIsolatedSniperPlugBot(SniperPlugBot):
                 require_remote_database=False,
                 run_once=False,
             )
-            _assert_remote_database_env_absent()
+            if backend == "sqlite":
+                _assert_remote_database_env_absent()
             hp_settings.validate_runtime()
             self._embedded_watcher_tasks["hp"] = asyncio.create_task(
                 _supervise_embedded_watcher("hp", run_hp_watcher, hp_settings),

@@ -41,8 +41,8 @@ class HPWatcherHealth:
                 "The delivery side is ready: HP deals post through the same "
                 "verified fanout as Walmart (server threshold + dedupe) as soon "
                 "as a watcher runs — the standalone HP watcher app on the shared "
-                "database, or embedded with `SNIPERPLUG_EMBED_HP_WATCHER=true` "
-                "in local-SQLite mode."
+                "database, or embedded in the main bot with "
+                "`SNIPERPLUG_EMBED_HP_WATCHER=true`."
             )
         if self.status == "healthy" and self.stale:
             state = "stale"

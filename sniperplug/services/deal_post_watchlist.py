@@ -29,6 +29,24 @@ from typing import Any
 
 log = logging.getLogger("sniperplug.deal_post_watchlist")
 
+def _row_value(row, name: str, index: int):  # noqa: ANN001, ANN202
+    """Read a column by name, falling back to position.
+
+    The production Turso process-isolated connection returns dict-like
+    rows that reject integer indexing (KeyError), while aiosqlite rows
+    accept both. Name-first works on every backend this bot uses.
+    """
+
+    try:
+        return row[name]
+    except (KeyError, IndexError, TypeError):
+        pass
+    try:
+        return row[index]
+    except Exception:  # noqa: BLE001
+        return None
+
+
 WATCHLIST_TABLE = "deal_post_watchlist"
 WATCHLIST_MAX_ITEMS = 200
 WATCHLIST_TTL_HOURS = 48
@@ -88,9 +106,9 @@ def _parse_dt(value: str | None) -> datetime | None:
 async def watchlist_count(db: Any) -> int:
     await ensure_watchlist_table(db)
     conn = db.require_conn()
-    cursor = await conn.execute(f"SELECT COUNT(*) FROM {WATCHLIST_TABLE}")
+    cursor = await conn.execute(f"SELECT COUNT(*) AS n FROM {WATCHLIST_TABLE}")
     row = await cursor.fetchone()
-    return int(row[0]) if row else 0
+    return int(_row_value(row, "n", 0) or 0) if row else 0
 
 
 async def add_to_watchlist(
@@ -118,11 +136,11 @@ async def add_to_watchlist(
     await ensure_watchlist_table(db)
     conn = db.require_conn()
     cursor = await conn.execute(
-        f"SELECT COUNT(*) FROM {WATCHLIST_TABLE} WHERE item_id = ?",
+        f"SELECT COUNT(*) AS n FROM {WATCHLIST_TABLE} WHERE item_id = ?",
         (clean_id,),
     )
     row = await cursor.fetchone()
-    exists = bool(row and row[0])
+    exists = bool(row and _row_value(row, "n", 0))
     if not exists:
         total = await watchlist_count(db)
         if total >= max_items:
@@ -178,9 +196,9 @@ async def prune_expired_watchlist(
     )
     rows = await cursor.fetchall()
     expired = [
-        str(row[0])
+        str(_row_value(row, "item_id", 0))
         for row in rows
-        if (_parse_dt(row[1]) or now) <= now
+        if (_parse_dt(_row_value(row, "expires_at", 1)) or now) <= now
     ]
     for item_id in expired:
         await conn.execute(
@@ -214,24 +232,24 @@ async def list_due_watchlist(
     rows = await cursor.fetchall()
     due: list[WatchlistEntry] = []
     for row in rows:
-        last_checked = _parse_dt(row[9])
+        last_checked = _parse_dt(_row_value(row, "last_checked_at", 9))
         if last_checked is not None and now - last_checked < timedelta(
             hours=interval_hours
         ):
             continue
         due.append(
             WatchlistEntry(
-                item_id=str(row[0]),
-                retailer=str(row[1] or "walmart"),
-                claimed_price_cents=row[2],
-                claim_type=str(row[3] or "online"),
-                source=str(row[4] or ""),
-                title=str(row[5] or ""),
-                online_price_cents=row[6],
-                added_at=str(row[7] or ""),
-                expires_at=str(row[8] or ""),
-                last_checked_at=row[9],
-                check_count=int(row[10] or 0),
+                item_id=str(_row_value(row, "item_id", 0)),
+                retailer=str(_row_value(row, "retailer", 1) or "walmart"),
+                claimed_price_cents=_row_value(row, "claimed_price_cents", 2),
+                claim_type=str(_row_value(row, "claim_type", 3) or "online"),
+                source=str(_row_value(row, "source", 4) or ""),
+                title=str(_row_value(row, "title", 5) or ""),
+                online_price_cents=_row_value(row, "online_price_cents", 6),
+                added_at=str(_row_value(row, "added_at", 7) or ""),
+                expires_at=str(_row_value(row, "expires_at", 8) or ""),
+                last_checked_at=_row_value(row, "last_checked_at", 9),
+                check_count=int(_row_value(row, "check_count", 10) or 0),
             )
         )
         if len(due) >= limit:

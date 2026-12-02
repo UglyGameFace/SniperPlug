@@ -111,6 +111,37 @@ def test_community_report_unknown_online_price() -> None:
     assert "reported by a community member" in text
 
 
+# --- row-shape regression -----------------------------------------------------
+
+
+class DictOnlyRow:
+    """Mimics the production Turso process-isolated row: name access
+    works, integer indexing raises KeyError (this broke the first live
+    proof — positional reads are banned in the new services)."""
+
+    def __init__(self, data: dict) -> None:
+        self._data = data
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            raise KeyError(key)
+        return self._data[key]
+
+
+def test_row_value_reads_dict_only_rows() -> None:
+    from sniperplug.services.deal_post_intake import _row_value as intake_value
+    from sniperplug.services.deal_post_watchlist import (
+        _row_value as watchlist_value,
+    )
+
+    row = DictOnlyRow({"guild_id": "1001", "n": 3})
+    assert intake_value(row, "guild_id", 0) == "1001"
+    assert watchlist_value(row, "n", 0) == 3
+    tuple_row = ("1001", 3)
+    assert intake_value(tuple_row, "guild_id", 0) == "1001"
+    assert watchlist_value(tuple_row, "n", 1) == 3
+
+
 # --- fake DB harness ----------------------------------------------------------
 
 

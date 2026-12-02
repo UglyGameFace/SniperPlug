@@ -40,6 +40,24 @@ from sniperplug.services.public_posting import normalize_retailer_key
 
 log = logging.getLogger("sniperplug.deal_post_intake")
 
+def _row_value(row, name: str, index: int):  # noqa: ANN001, ANN202
+    """Read a column by name, falling back to position.
+
+    The production Turso process-isolated connection returns dict-like
+    rows that reject integer indexing (KeyError), while aiosqlite rows
+    accept both. Name-first works on every backend this bot uses.
+    """
+
+    try:
+        return row[name]
+    except (KeyError, IndexError, TypeError):
+        pass
+    try:
+        return row[index]
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # The Tier B label. Verbatim wording lives in these constants and in
 # ``render_community_report``; tests pin the exact strings.
 COMMUNITY_REPORT_HEADER = "⚠️ **Community-reported — not verified by SniperPlug**"
@@ -232,7 +250,7 @@ async def community_reports_allowed(db: Any, guild_id: int) -> bool:
     row = await cursor.fetchone()
     if row is None:
         return True
-    return not bool(row[0])
+    return not bool(_row_value(row, "opted_out", 0))
 
 
 async def set_community_reports_allowed(
@@ -270,7 +288,7 @@ async def _already_reported(
     if row is None:
         return False
     try:
-        posted_at = datetime.fromisoformat(str(row[0]))
+        posted_at = datetime.fromisoformat(str(_row_value(row, "posted_at", 0)))
     except ValueError:
         return False
     if posted_at.tzinfo is None:
@@ -332,19 +350,19 @@ async def fanout_community_report(
     posted: list[int] = []
     for row in rows:
         try:
-            guild_id = int(str(row[0]))
+            guild_id = int(str(_row_value(row, "guild_id", 0)))
         except (TypeError, ValueError):
             continue
         try:
             retailers = {
                 normalize_retailer_key(value)
-                for value in json.loads(row[1] or "[]")
+                for value in json.loads(_row_value(row, "retailers_json", 1) or "[]")
             }
         except Exception:
             continue
         if wanted not in retailers:
             continue
-        channel_id = decode_channel_id(row[2])
+        channel_id = decode_channel_id(_row_value(row, "channel_id", 2))
         if channel_id is None:
             continue
         if not await community_reports_allowed(db, guild_id):

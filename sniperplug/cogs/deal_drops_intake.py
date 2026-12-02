@@ -35,21 +35,47 @@ so the cog posts one short plain-text ``message.reply`` (no author ping)
 with one line per item — a verified markdown only when the
 classification says so, a page-observed price labelled as exactly that,
 never a % claim. No embeds, no new commands.
+
+Owner-approved 2026-12-01 (deal-post intake): a pasted post may also
+carry a claimed price (parsed by ``deal_post_intake``), including posts
+whose only link is a shortlink (pl.deal & friends — resolved by redirect
+target only, walmart.com itself is never fetched). Every intaken item
+goes on the bounded 48h online watchlist (``deal_post_watchlist``),
+rechecked through the same exact path. A claim the online recheck does
+not confirm is Tier B: posted ONLY under the community-reported /
+unverified label (``render_community_report``), fanned out only to
+guilds whose existing public alerts are enabled for Walmart and that
+have not opted out — never in proven-deal formatting.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from sniperplug.providers.base import ProviderStatus
 from sniperplug.providers.registry import provider_registry
+from sniperplug.services.deal_post_intake import (
+    DealClaim,
+    extract_shortlinks,
+    fanout_community_report,
+    parse_deal_claim,
+    render_community_report,
+)
+from sniperplug.services.deal_post_watchlist import (
+    add_to_watchlist,
+    list_due_watchlist,
+    mark_watchlist_checked,
+)
 from sniperplug.services.walmart_exact_verification_queue import (
     MANUAL_INTAKE_MIN_DISCOUNT,
     VERIFIED_PAGE_PRICE_STATUS,
@@ -112,6 +138,12 @@ class DealDropsIntakeConfig:
     channel_id: int = 0
     max_per_minute: int = 5
     dedupe_minutes: int = 15
+    # Owner-approved 2026-12-01: unconfirmed claims may be posted under
+    # the community-reported label, and every intaken item is watched
+    # online for 48h. Both default on; either can be turned off by env.
+    community_reports: bool = True
+    watchlist_enabled: bool = True
+    watchlist_ttl_hours: int = 48
 
     @classmethod
     def from_env(cls) -> DealDropsIntakeConfig:
@@ -122,7 +154,55 @@ class DealDropsIntakeConfig:
             dedupe_minutes=max(
                 0, _env_int("SNIPERPLUG_DEAL_DROPS_DEDUPE_MINUTES", 15)
             ),
+            community_reports=_env_bool(
+                "SNIPERPLUG_DEAL_POST_COMMUNITY_REPORTS", True
+            ),
+            watchlist_enabled=_env_bool(
+                "SNIPERPLUG_DEAL_POST_WATCHLIST", True
+            ),
+            watchlist_ttl_hours=max(
+                1, _env_int("SNIPERPLUG_DEAL_POST_WATCHLIST_HOURS", 48)
+            ),
         )
+
+
+class _StopAtWalmartRedirect(urllib.request.HTTPRedirectHandler):
+    """Capture a redirect TO walmart.com instead of following it.
+
+    The bot never fetches walmart.com pages (bot wall); the redirect
+    target URL alone carries the item ID, which is all intake needs.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN202
+        if "walmart.com" in newurl:
+            raise urllib.error.URLError(f"walmart-target:{newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _resolve_shortlink_sync(url: str) -> str | None:
+    """Resolve one shortlink to a Walmart item ID, or None."""
+
+    opener = urllib.request.build_opener(_StopAtWalmartRedirect())
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0 (compatible; SniperPlug)"}
+    )
+    try:
+        with opener.open(request, timeout=5) as response:
+            final_url = response.geturl() or ""
+    except urllib.error.URLError as error:
+        reason = str(getattr(error, "reason", error))
+        if reason.startswith("walmart-target:"):
+            final_url = reason.split(":", 1)[1]
+        else:
+            return None
+    except Exception:  # noqa: BLE001 - a bad link must not break intake.
+        return None
+    match = _WALMART_IP_URL_RE.search(final_url)
+    return match.group(1) if match else None
+
+
+async def resolve_shortlink_item_id(url: str) -> str | None:
+    return await asyncio.to_thread(_resolve_shortlink_sync, url)
 
 
 def extract_walmart_item_ids(content: str) -> list[str]:
@@ -207,13 +287,32 @@ class DealDropsIntakeCog(commands.Cog):
         channel = getattr(message, "channel", None)
         if channel is None or getattr(channel, "id", None) != self.config.channel_id:
             return
-        item_ids = extract_walmart_item_ids(getattr(message, "content", "") or "")
+        content = getattr(message, "content", "") or ""
+        item_ids = extract_walmart_item_ids(content)
+        if not item_ids:
+            # A pasted deal post may carry only a shortlink (the missed
+            # 2026-12-01 Canon deal was a bare pl.deal link). Resolve at
+            # most two; the redirect target alone carries the item ID.
+            for link in extract_shortlinks(content)[:2]:
+                resolved = await resolve_shortlink_item_id(link)
+                if resolved and resolved not in item_ids:
+                    item_ids.append(resolved)
         if not item_ids:
             return
-        await self._handle_items(message, item_ids)
+        source = (
+            getattr(author, "display_name", None)
+            or getattr(author, "name", None)
+            or "a community member"
+        )
+        claim = parse_deal_claim(content, source=str(source))
+        await self._handle_items(message, item_ids, claim=claim)
 
     async def _handle_items(
-        self, message: discord.Message, item_ids: list[str]
+        self,
+        message: discord.Message,
+        item_ids: list[str],
+        *,
+        claim: DealClaim | None = None,
     ) -> None:
         now = time.monotonic()
         dedupe_seconds = self.config.dedupe_minutes * 60.0
@@ -277,6 +376,9 @@ class DealDropsIntakeCog(commands.Cog):
                     )
                     continue
                 lines.append(self._result_line(result))
+                extra = await self._claim_followup(result, claim)
+                if extra:
+                    lines.append(extra)
             log.info(
                 "Deal-drops intake verified channel_id=%s items=%s",
                 self.config.channel_id,
@@ -299,6 +401,166 @@ class DealDropsIntakeCog(commands.Cog):
             )
         if lines:
             await self._reply(message, "\n".join(lines))
+
+    @staticmethod
+    def _online_cents(result: object, claim: DealClaim | None) -> int | None:
+        candidate = getattr(result, "candidate", None)
+        if candidate is not None:
+            current = getattr(candidate, "api_current_price", None) or getattr(
+                candidate, "current_price", None
+            )
+            if current is not None:
+                try:
+                    return int(round(float(current) * 100))
+                except (TypeError, ValueError):
+                    pass
+        if claim is not None:
+            return claim.online_hint_cents
+        return None
+
+    async def _claim_followup(
+        self, result: object, claim: DealClaim | None
+    ) -> str:
+        """Watchlist every intaken item; Tier B for unconfirmed claims.
+
+        Tier A (verified markdown) needs nothing extra: the exact path
+        already stored the item for the normal proven-deal lanes. Any
+        other outcome with a claimed price is community-reported tier:
+        the label is rendered here and fanned out only to guilds whose
+        existing public alerts allow it.
+        """
+
+        if claim is None or claim.claimed_price_cents is None:
+            return ""
+        if claim.retailer != "walmart":
+            return ""
+        item_id = str(getattr(result, "item_id", "") or "")
+        if not item_id:
+            return ""
+        candidate = getattr(result, "candidate", None)
+        title = _short_title(
+            str(getattr(candidate, "title", "") or "") if candidate else "",
+            f"Walmart item {item_id}",
+        )
+        online_cents = self._online_cents(result, claim)
+        db = getattr(self.bot, "db", None)
+        watched = False
+        if self.config.watchlist_enabled and db is not None:
+            try:
+                watched = await add_to_watchlist(
+                    db,
+                    item_id=item_id,
+                    claimed_price_cents=claim.claimed_price_cents,
+                    claim_type=claim.claim_type,
+                    source=claim.source,
+                    title=title,
+                    online_price_cents=online_cents,
+                    ttl_hours=self.config.watchlist_ttl_hours,
+                )
+            except Exception as error:  # noqa: BLE001 - watchlist must not break intake.
+                log.warning("Watchlist add failed for %s: %s", item_id, error)
+        if getattr(result, "classification", None) == "verified_markdown":
+            return "👀 On the 48h watchlist." if watched else ""
+        if not self.config.community_reports:
+            return "👀 On the 48h watchlist." if watched else ""
+        text = render_community_report(
+            title=title,
+            claimed_price_cents=claim.claimed_price_cents,
+            claim_type=claim.claim_type,
+            source=claim.source,
+            online_price_cents=online_cents,
+        )
+        posted: list[int] = []
+        if db is not None:
+            try:
+                posted = await fanout_community_report(
+                    self.bot,
+                    db,
+                    item_id=item_id,
+                    text=text,
+                    claimed_price_cents=claim.claimed_price_cents,
+                )
+            except Exception as error:  # noqa: BLE001 - fanout must not break intake.
+                log.warning("Community report fanout failed for %s: %s", item_id, error)
+        if posted:
+            note = (
+                f"⚠️ Posted as community-reported (unverified) to "
+                f"{len(posted)} server(s)."
+            )
+            return f"{note} 👀 On the 48h watchlist." if watched else note
+        # No eligible guild channel (or no database): the label itself is
+        # the Tier B post in this intake channel.
+        return f"{text}\n👀 On the 48h watchlist." if watched else text
+
+    # -- watchlist recheck loop -------------------------------------------
+
+    async def cog_load(self) -> None:
+        if self.config.watchlist_enabled and not self._watchlist_loop.is_running():
+            self._watchlist_loop.start()
+
+    async def cog_unload(self) -> None:
+        if self._watchlist_loop.is_running():
+            self._watchlist_loop.cancel()
+
+    @tasks.loop(minutes=30)
+    async def _watchlist_loop(self) -> None:
+        await self._run_watchlist_rechecks()
+
+    @_watchlist_loop.before_loop
+    async def _watchlist_before_loop(self) -> None:
+        wait = getattr(self.bot, "wait_until_ready", None)
+        if callable(wait):
+            await wait()
+
+    async def _run_watchlist_rechecks(self) -> int:
+        """Recheck due watchlist items through the existing exact path.
+
+        A price drop found here is stored by ``verify_single_exact_item``
+        itself, so the normal exact lanes can upgrade the item to a
+        proven deal. Returns how many items were rechecked.
+        """
+
+        db = getattr(self.bot, "db", None)
+        if db is None:
+            return 0
+        try:
+            due = await list_due_watchlist(db)
+        except Exception as error:  # noqa: BLE001
+            log.warning("Watchlist read failed: %s", error)
+            return 0
+        if not due:
+            return 0
+        provider = provider_registry.get("walmart")
+        if provider is None:
+            return 0
+        try:
+            health = await provider.healthcheck()
+        except Exception:  # noqa: BLE001
+            return 0
+        if health.status != ProviderStatus.READY:
+            return 0
+        checked = 0
+        for entry in due:
+            try:
+                result = await verify_single_exact_item(
+                    db,
+                    provider,
+                    entry.item_id,
+                    min_discount=MANUAL_INTAKE_MIN_DISCOUNT,
+                )
+                await mark_watchlist_checked(
+                    db,
+                    item_id=entry.item_id,
+                    online_price_cents=self._online_cents(result, None),
+                )
+                checked += 1
+            except Exception as error:  # noqa: BLE001 - one item must not drop the batch.
+                log.warning(
+                    "Watchlist recheck failed for %s: %s", entry.item_id, error
+                )
+        if checked:
+            log.info("Deal-post watchlist rechecked items=%s", checked)
+        return checked
 
     @staticmethod
     def _result_line(result: object) -> str:

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from sniperplug.models.candidate import SourceCandidate
@@ -66,6 +67,12 @@ class ExactPriceEnrichmentResult:
     failed: int = 0
     skipped: int = 0
     proofs_blocked: int = 0
+    # Exact-verified non-selected offers found on the same detail payloads
+    # (other sellers, other conditions such as Like New). They are kept out
+    # of ``candidates`` on purpose: the item's own lanes stay selected-offer
+    # only, and sibling offers reach members solely through the opt-in
+    # extreme lead flow.
+    sibling_candidates: tuple[SourceCandidate, ...] = field(default_factory=tuple)
 
     def summary_line(self) -> str:
         return (
@@ -163,23 +170,36 @@ async def enrich_walmart_exact_prices(
                     ),
                 )
             except Exception:
-                return index, None, "failed"
+                return index, None, "failed", ()
 
             if exact is None:
-                return index, None, "failed"
+                return index, None, "failed", ()
 
             returned_id = _candidate_item_id(exact)
             if returned_id != item_id:
-                return index, None, "identity_mismatch"
+                return index, None, "identity_mismatch", ()
 
             _apply_exact_payload_offer_identity(exact, payload=payload, item_id=item_id)
             merged = _merge_exact_candidate(candidate, exact, item_id=item_id)
+            # The same payload also names every other offer on this item.
+            # Read them all now, while the payload is in hand: a cheap
+            # sibling offer (another seller, or a Like New offer) is
+            # otherwise invisible behind the selected offer's normal price.
+            siblings = sibling_offer_candidates(
+                provider,
+                payload,
+                item_id=item_id,
+                seed=candidate,
+                selected_offer_id=str(
+                    getattr(merged, "selected_offer_id", "") or ""
+                ),
+            )
             if exact_offer_identity(merged) is None:
                 attrs = dict(getattr(merged, "variant_attributes", None) or {})
                 attrs["exactDetailOfferIdentityStatus"] = "blocked"
                 merged.variant_attributes = attrs
-                return index, merged, "offer_identity_missing"
-            return index, merged, "enriched"
+                return index, merged, "offer_identity_missing", siblings
+            return index, merged, "enriched", siblings
 
     outcomes = await asyncio.gather(
         *(refresh(index, candidate, item_id) for index, candidate, item_id in selected)
@@ -190,7 +210,9 @@ async def enrich_walmart_exact_prices(
     identity_mismatches = 0
     offer_identity_blocked = 0
     failed = 0
-    for index, exact, status in outcomes:
+    sibling_candidates_found: list[SourceCandidate] = []
+    for index, exact, status, siblings in outcomes:
+        sibling_candidates_found.extend(siblings)
         if status == "identity_mismatch":
             identity_mismatches += 1
             proofs_blocked += int(
@@ -233,6 +255,7 @@ async def enrich_walmart_exact_prices(
         failed=failed,
         skipped=max(0, len(original) - len(selected)),
         proofs_blocked=proofs_blocked,
+        sibling_candidates=tuple(sibling_candidates_found),
     )
 
 
@@ -261,6 +284,438 @@ def exact_detail_verified_candidates(
             continue
         verified.append(candidate)
     return verified
+
+
+# ---------------------------------------------------------------------------
+# Sibling offers: every non-selected offer on an exact-checked item.
+#
+# The exact-detail check above prices only the selected (buy-box) offer. The
+# same payload also lists the item's other offers — other sellers, including
+# third-party marketplace sellers, and other conditions such as Like New.
+# A cheap offer hiding behind a normal selected price was invisible to every
+# lane. The walk below builds one candidate per sibling offer through the
+# exact same builder + payload-identity + merge path as the selected offer,
+# scoped to that offer's own node, so each sibling carries its own offer ID,
+# seller, condition, price and shipping truth. Isolation runs both ways: a
+# sibling never donates identity to the selected offer (the selected-offer
+# build is untouched), and the selected offer never donates to a sibling —
+# the scoped payload copy replaces every offer-scoped root field with the
+# sibling node's own values and deletes the ones the node does not carry,
+# because the provider's normalizers fall back to root fields when a node
+# is silent. A sibling is kept only when its own exact offer identity
+# resolves and it carries a positive payable price; anything less fails
+# closed and is dropped. Kept siblings are marked ``siblingOfferProof`` and
+# are routed by callers into the opt-in extreme lead flow only — they never
+# enter the item's selected-offer lanes or its item-keyed verification row.
+# ---------------------------------------------------------------------------
+
+SIBLING_OFFER_PROOF_ATTR = "siblingOfferProof"
+MAX_SIBLING_OFFERS_PER_ITEM = 12
+
+_ROOT_CURRENT_PRICE_KEYS = (
+    "salePrice",
+    "sale_price",
+    "currentPrice",
+    "current_price",
+    "price",
+    "minPrice",
+    "min_price",
+)
+_ROOT_REFERENCE_KEYS = (
+    "wasPrice",
+    "was_price",
+    "was",
+    "regularPrice",
+    "regular_price",
+    "strikeThroughPrice",
+    "strikethroughPrice",
+    "strike_through_price",
+    "comparisonPrice",
+    "comparison_price",
+    "originalPrice",
+    "original_price",
+)
+_ROOT_SELLER_KEYS = (
+    "sellerName",
+    "sellerDisplayName",
+    "sellerId",
+    "sellerID",
+    "seller",
+    "sellerInfo",
+)
+_ROOT_SHIPPING_KEYS = (
+    "shippingPrice",
+    "shippingCost",
+    "shippingFee",
+    "freeShipping",
+    "isFreeShipping",
+    "shippingIsFree",
+    "shippingOption",
+)
+_ROOT_OFFER_ID_KEYS = ("offerId", "offerID", "selectedOfferId", "buyBoxOfferId")
+_ROOT_MARKETPLACE_KEYS = ("isMarketPlaceItem", "isMarketplaceItem", "marketplace")
+_ROOT_CONDITION_KEYS = ("condition", "conditionType", "productCondition")
+_ROOT_FULFILLMENT_KEYS = (
+    "fulfillmentType",
+    "fulfillment",
+    "fulfillmentBadge",
+    "fulfillmentSummary",
+)
+
+
+def is_sibling_offer_candidate(candidate: Any) -> bool:
+    attrs = dict(getattr(candidate, "variant_attributes", None) or {})
+    return (
+        str(attrs.get(SIBLING_OFFER_PROOF_ATTR) or "").strip().lower() == "yes"
+    )
+
+
+def sibling_offer_candidates(
+    provider: Any,
+    payload: Any,
+    *,
+    item_id: str,
+    seed: SourceCandidate,
+    selected_offer_id: str = "",
+) -> list[SourceCandidate]:
+    """Build exact-verified candidates for every sibling offer on an item.
+
+    ``payload`` is the raw exact-detail payload already fetched for the
+    selected-offer check; no extra provider call is made. The selected
+    offer itself is excluded — it is the main candidate, built by the
+    caller through the unchanged path.
+    """
+
+    if not isinstance(payload, dict):
+        return []
+    candidate_builder = getattr(
+        getattr(provider, "inner", provider), "_candidate_from_item", None
+    )
+    if not callable(candidate_builder):
+        return []
+    selected_id = str(selected_offer_id or "").strip()
+    if not selected_id:
+        selected_id = _payload_selected_offer_id(payload) or ""
+
+    siblings: list[SourceCandidate] = []
+    for offer_id, node in _offer_nodes_by_id(payload).items():
+        if len(siblings) >= MAX_SIBLING_OFFERS_PER_ITEM:
+            break
+        if selected_id and offer_id == selected_id:
+            continue
+        if not _node_belongs_to_item(node, item_id):
+            continue
+        scoped = _sibling_payload_copy(payload, node)
+        if scoped is None:
+            continue
+        built = _build_offer_candidate(
+            candidate_builder, scoped, item_id=item_id, seed=seed
+        )
+        if built is None:
+            continue
+        if str(getattr(built, "selected_offer_id", "") or "") != offer_id:
+            # The builder resolved a different offer than the one scoped;
+            # never relabel another offer's proof as this sibling's.
+            continue
+        _mark_sibling_offer(built, item_id=item_id, selected_offer_id=selected_id)
+        siblings.append(built)
+    return siblings
+
+
+def build_sibling_offer_candidate(
+    provider: Any,
+    payload: Any,
+    *,
+    item_id: str,
+    seed: SourceCandidate,
+    offer_id: str,
+) -> SourceCandidate | None:
+    """Rebuild one sibling offer from a fresh detail payload.
+
+    Used by the extreme lead pre-send recheck: the refreshed candidate must
+    be the same sibling offer, not the item's selected offer. Returns None
+    when the offer is gone or its own identity/price proof no longer
+    resolves. When the offer has become the selected offer, the plain
+    payload build resolves it and is used instead.
+    """
+
+    if not isinstance(payload, dict) or not offer_id:
+        return None
+    candidate_builder = getattr(
+        getattr(provider, "inner", provider), "_candidate_from_item", None
+    )
+    if not callable(candidate_builder):
+        return None
+    selected_id = _payload_selected_offer_id(payload)
+    if selected_id is not None and selected_id == offer_id:
+        built = _build_offer_candidate(
+            candidate_builder,
+            payload,
+            item_id=item_id,
+            seed=seed,
+            require_identity=False,
+        )
+        if built is None or str(getattr(built, "selected_offer_id", "") or "") != offer_id:
+            return None
+        _mark_sibling_offer(built, item_id=item_id, selected_offer_id=selected_id)
+        return built
+    node = _offer_nodes_by_id(payload).get(offer_id)
+    if node is None or not _node_belongs_to_item(node, item_id):
+        return None
+    scoped = _sibling_payload_copy(payload, node)
+    if scoped is None:
+        return None
+    built = _build_offer_candidate(
+        candidate_builder,
+        scoped,
+        item_id=item_id,
+        seed=seed,
+        require_identity=False,
+    )
+    if built is None or str(getattr(built, "selected_offer_id", "") or "") != offer_id:
+        return None
+    _mark_sibling_offer(built, item_id=item_id, selected_offer_id=selected_id or "")
+    return built
+
+
+def sibling_offer_present(payload: Any, offer_id: str) -> bool:
+    """True when a fresh payload still carries this offer in any position."""
+
+    if not isinstance(payload, dict) or not offer_id:
+        return False
+    if _payload_selected_offer_id(payload) == offer_id:
+        return True
+    return offer_id in _offer_nodes_by_id(payload)
+
+
+def _payload_selected_offer_id(payload: dict[str, Any]) -> str | None:
+    for key in ("selectedOffer", "buyBoxOffer"):
+        node = payload.get(key)
+        if isinstance(node, dict):
+            offer_id = _node_offer_id(node)
+            if offer_id:
+                return offer_id
+    return _first_text(payload.get("offerId"), payload.get("offerID"))
+
+
+def _node_offer_id(node: dict[str, Any]) -> str | None:
+    return _first_text(node.get("offerId"), node.get("offerID"), node.get("id"))
+
+
+def _node_belongs_to_item(node: dict[str, Any], item_id: str) -> bool:
+    node_item_id = _first_text(node.get("itemId"), node.get("usItemId"))
+    return node_item_id is None or node_item_id == str(item_id)
+
+
+def _offer_nodes_by_id(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    nodes: dict[str, dict[str, Any]] = {}
+    offers = payload.get("offers")
+    if isinstance(offers, list):
+        for entry in offers:
+            if isinstance(entry, dict):
+                offer_id = _node_offer_id(entry)
+                if offer_id and offer_id not in nodes:
+                    nodes[offer_id] = entry
+    offers_map = payload.get("offersMap")
+    if isinstance(offers_map, dict):
+        for entry in offers_map.values():
+            if isinstance(entry, dict):
+                offer_id = _node_offer_id(entry)
+                if offer_id and offer_id not in nodes:
+                    nodes[offer_id] = entry
+    return nodes
+
+
+def _node_price(node: dict[str, Any]) -> float | None:
+    # Same field order the selected-offer normalizer uses for a node.
+    for value in (
+        node.get("salePrice"),
+        node.get("currentPrice"),
+        _path_value(node, "priceInfo", "currentPrice"),
+        node.get("price"),
+    ):
+        price = _positive_number(value)
+        if price is not None:
+            return price
+    return None
+
+
+def _sibling_payload_copy(
+    payload: dict[str, Any],
+    node: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Scope a detail payload to one sibling offer.
+
+    The sibling node is promoted to the selected-offer position and every
+    offer-scoped root field is replaced with the node's own value — or
+    deleted when the node does not carry one — so the provider's root
+    fallbacks can only ever read this offer's own data. Item-level fields
+    (title, images, category, and the item's list/MSRP context used as
+    anomaly evidence) are shared by all offers and stay untouched.
+    """
+
+    price = _node_price(node)
+    if price is None:
+        return None
+    scoped = deepcopy(payload)
+    node_copy = deepcopy(node)
+    scoped["selectedOffer"] = node_copy
+    scoped["buyBoxOffer"] = node_copy
+
+    for key in _ROOT_OFFER_ID_KEYS:
+        scoped.pop(key, None)
+    offer_id = _node_offer_id(node)
+    if offer_id:
+        scoped["offerId"] = offer_id
+
+    for key in _ROOT_CURRENT_PRICE_KEYS:
+        scoped.pop(key, None)
+    scoped["salePrice"] = price
+    node_price_info = node.get("priceInfo")
+    if isinstance(node_price_info, dict):
+        scoped_price_info = deepcopy(node_price_info)
+        if _positive_number(scoped_price_info.get("currentPrice")) is None:
+            scoped_price_info["currentPrice"] = price
+        scoped["priceInfo"] = scoped_price_info
+    else:
+        scoped["priceInfo"] = {"currentPrice": price}
+    scoped.pop("price_info", None)
+    node_price_info_snake = node.get("price_info")
+    if isinstance(node_price_info_snake, dict):
+        scoped["price_info"] = deepcopy(node_price_info_snake)
+
+    # A was/regular reference belongs to the offer that declares it: keep
+    # only the sibling node's own, never the selected offer's markdown.
+    for key in _ROOT_REFERENCE_KEYS:
+        scoped.pop(key, None)
+    for key in ("wasPrice", "regularPrice", "strikeThroughPrice", "originalPrice"):
+        if node.get(key) is not None:
+            scoped[key] = deepcopy(node[key])
+
+    for key in _ROOT_SELLER_KEYS:
+        scoped.pop(key, None)
+    seller_name = _first_text(
+        node.get("sellerName"),
+        node.get("sellerDisplayName"),
+        _path_value(node, "seller", "name"),
+        _path_value(node, "sellerInfo", "sellerName"),
+        _path_value(node, "sellerInfo", "name"),
+    )
+    if seller_name:
+        scoped["sellerName"] = seller_name
+    seller_id = _first_text(
+        node.get("sellerId"),
+        node.get("sellerID"),
+        _path_value(node, "seller", "id"),
+        _path_value(node, "sellerInfo", "sellerId"),
+    )
+    if seller_id:
+        scoped["sellerId"] = seller_id
+    if isinstance(node.get("seller"), dict):
+        scoped["seller"] = deepcopy(node["seller"])
+    if isinstance(node.get("sellerInfo"), dict):
+        scoped["sellerInfo"] = deepcopy(node["sellerInfo"])
+
+    node_marketplace = _first_explicit_bool(
+        node.get("isMarketPlaceItem"),
+        node.get("isMarketplaceItem"),
+        node.get("marketplace"),
+    )
+    for key in _ROOT_MARKETPLACE_KEYS:
+        scoped.pop(key, None)
+    if node_marketplace is not None:
+        scoped["marketplace"] = node_marketplace
+
+    # The selected offer's shipping must never make a sibling's delivered
+    # price look known: only the node's own shipping fields survive.
+    for key in _ROOT_SHIPPING_KEYS:
+        scoped.pop(key, None)
+    for key in _ROOT_SHIPPING_KEYS:
+        if node.get(key) is not None:
+            scoped[key] = deepcopy(node[key])
+
+    node_condition = _first_text(
+        node.get("conditionType"),
+        _path_value(node, "condition", "type"),
+        _path_value(node, "condition", "name"),
+        node.get("condition") if isinstance(node.get("condition"), str) else None,
+    )
+    if node_condition is None:
+        for key in _ROOT_CONDITION_KEYS:
+            scoped.pop(key, None)
+
+    node_fulfillment = _first_text(
+        node.get("fulfillmentType"),
+        node.get("fulfillment"),
+        node.get("fulfillmentBadge"),
+    )
+    if node_fulfillment is None:
+        for key in _ROOT_FULFILLMENT_KEYS:
+            scoped.pop(key, None)
+
+    return scoped
+
+
+def _build_offer_candidate(
+    candidate_builder: Any,
+    scoped_payload: dict[str, Any],
+    *,
+    item_id: str,
+    seed: SourceCandidate,
+    require_identity: bool = True,
+) -> SourceCandidate | None:
+    try:
+        exact = candidate_builder(
+            scoped_payload,
+            request=ProviderScanRequest(
+                source_key="walmart_exact_detail",
+                query=item_id,
+                max_results=1,
+                metadata={
+                    "exact_detail_price_check": "yes",
+                    "sibling_offer_check": "yes",
+                },
+            ),
+        )
+    except Exception:  # noqa: BLE001 - one bad sibling never blocks the item.
+        return None
+    if exact is None or _candidate_item_id(exact) != item_id:
+        return None
+    _apply_exact_payload_offer_identity(
+        exact, payload=scoped_payload, item_id=item_id
+    )
+    merged = _merge_exact_candidate(seed, exact, item_id=item_id)
+    if require_identity and exact_offer_identity(merged) is None:
+        return None
+    if _positive_number(
+        getattr(merged, "api_current_price", None)
+        or getattr(merged, "current_price", None)
+    ) is None:
+        return None
+    return merged
+
+
+def _mark_sibling_offer(
+    candidate: SourceCandidate,
+    *,
+    item_id: str,
+    selected_offer_id: str,
+) -> None:
+    attrs = dict(getattr(candidate, "variant_attributes", None) or {})
+    attrs[SIBLING_OFFER_PROOF_ATTR] = "yes"
+    attrs["siblingOfferOfItemId"] = str(item_id)
+    if selected_offer_id:
+        attrs["siblingOfferSelectedOfferId"] = str(selected_offer_id)
+    candidate.variant_attributes = attrs
+    offer_id = str(getattr(candidate, "selected_offer_id", "") or "")
+    suffix = f":sibling:{offer_id}"
+    if not str(candidate.candidate_id or "").endswith(suffix):
+        candidate.candidate_id = f"{candidate.candidate_id}{suffix}"
+    signal = f"sibling offer on exact item {item_id}: offer {offer_id}"
+    signals = list(getattr(candidate, "signals", ()) or ())
+    if signal not in signals:
+        signals.append(signal)
+    candidate.signals = signals[:24]
 
 
 def _select_candidates(

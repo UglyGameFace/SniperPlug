@@ -414,7 +414,7 @@ class AutoScanRunnerCog(commands.Cog):
             settings = {"forced": True, "retailer": AUTO_SCAN_RETAILER}
 
         preset = select_autoscan_preset(guild.guild_id, force=force, query_count_override=query_count_override)
-        result = await run_autoscan_verified_category(self.bot.db, guild.guild_id, preset=preset)
+        result = await run_autoscan_verified_category(self.bot.db, guild.guild_id, preset=preset, bot=self.bot)
         warnings = clean_warning_list(result.warnings)
         if report_label:
             warnings.append(f"{report_label}: scanned **{len(preset.queries)}** route(s) in this pass.")
@@ -612,7 +612,7 @@ def rotated_query_slice(queries: tuple[str, ...], *, guild_id: int, query_count:
     return tuple(rotated)
 
 
-async def run_autoscan_verified_category(db, guild_id: int, *, preset: HuntPreset) -> VerifiedHuntResult:
+async def run_autoscan_verified_category(db, guild_id: int, *, preset: HuntPreset, bot=None) -> VerifiedHuntResult:
     """Run the bounded autoscan collector while retaining exact-item price observations.
 
     Scheduled scans stay lightweight (two pages per route, bounded concurrency and
@@ -624,6 +624,7 @@ async def run_autoscan_verified_category(db, guild_id: int, *, preset: HuntPrese
         db,
         guild_id,
         preset=preset,
+        bot=bot,
     )
 
 

@@ -477,6 +477,7 @@ class AutoDiscoveryCog(commands.Cog):
                 guild_id=job.guild_id,
                 use_price_memory=False,
                 min_discount=min_discount,
+                bot=self.bot,
             )
             min_discount = int(chunk_result.min_discount)
             all_cards.extend(chunk_result.cards)

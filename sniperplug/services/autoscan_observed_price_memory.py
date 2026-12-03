@@ -145,6 +145,7 @@ async def collect_verified_discount_cards_with_observed_memory(
     guild_id: int | None = None,
     use_price_memory: bool = False,
     min_discount: int | None = None,
+    bot: Any = None,
 ) -> hunt.VerifiedHuntResult:
     """Discover broadly, then surface only official exact-detail Walmart rows.
 
@@ -355,6 +356,30 @@ async def collect_verified_discount_cards_with_observed_memory(
     ):
         warnings.append(exact_prices.summary_line())
 
+    if bot is not None and db is not None and exact_prices.sibling_candidates:
+        # Sibling offers (other sellers / Like New) read from the same
+        # exact-detail payloads go to the opt-in extreme lead flow only:
+        # DM delivery to opted-in subscribers, never a public card here.
+        try:
+            from sniperplug.services.walmart_extreme_price_fanout import (
+                deliver_sibling_offer_leads,
+            )
+
+            sibling_totals = await deliver_sibling_offer_leads(
+                bot, db, exact_prices.sibling_candidates
+            )
+            if sibling_totals.get("dm_sent"):
+                warnings.append(
+                    "Sibling-offer leads: "
+                    f"**{len(exact_prices.sibling_candidates)}** extra offer(s) read on checked items • "
+                    f"**{sibling_totals['dm_sent']}** lead DM(s) sent to opted-in subscribers."
+                )
+        except Exception as error:  # noqa: BLE001 - sibling leads never break the scan.
+            warnings.append(
+                "Sibling-offer lead delivery failed safely; scan results unaffected: "
+                f"{type(error).__name__}"
+            )
+
     merged_route_stats = merge_route_stats(route_stats)
     aggregate = ProviderScanResult(
         provider_key="walmart",
@@ -439,6 +464,7 @@ async def run_autoscan_verified_category_with_observed_memory(
     guild_id: int,
     *,
     preset: HuntPreset,
+    bot: Any = None,
 ) -> hunt.VerifiedHuntResult:
     return await collect_verified_discount_cards_with_observed_memory(
         requested_by="autoscan",
@@ -446,4 +472,5 @@ async def run_autoscan_verified_category_with_observed_memory(
         db=db,
         guild_id=guild_id,
         use_price_memory=True,
+        bot=bot,
     )

@@ -108,7 +108,7 @@ class AutoScanRunnerCog(legacy.AutoScanRunnerCog):
         query_count = resolve_native_query_count(force=force, query_count_override=query_count_override)
         coverage = rotating_catalog_slice(guild_id=guild.guild_id, query_count=query_count)
         preset = build_native_broad_preset(None, guild_id=guild.guild_id, query_count=query_count, coverage=coverage)
-        result = await legacy.run_autoscan_verified_category(self.bot.db, guild.guild_id, preset=preset)
+        result = await legacy.run_autoscan_verified_category(self.bot.db, guild.guild_id, preset=preset, bot=self.bot)
         warnings = legacy.clean_warning_list(result.warnings)
         warnings.append(coverage.summary_line())
         warnings.append(

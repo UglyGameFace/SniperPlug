@@ -48,6 +48,9 @@ from sniperplug.services.walmart_global_offer_memory import exact_offer_identity
 from sniperplug.services.walmart_exact_price_enrichment import (
     _positive_number,
     _trusted_reference,
+    build_sibling_offer_candidate,
+    is_sibling_offer_candidate,
+    sibling_offer_present,
 )
 from sniperplug.services.walmart_extreme_price_signals import (
     ABSOLUTE_EXTREME_MAX_PRICE,
@@ -259,6 +262,46 @@ def _same_seller_name(original: Any, refreshed: Any) -> bool:
     return first in WALMART_FIRST_PARTY_SELLERS and second in WALMART_FIRST_PARTY_SELLERS
 
 
+async def _fetch_refreshed_sibling_candidate(
+    provider: Any,
+    candidate: Any,
+    *,
+    timeout_seconds: float,
+) -> tuple[Any | None, bool]:
+    """Rebuild a sibling offer from a fresh detail payload for a recheck.
+
+    Returns (refreshed candidate, offer still present). The ordinary exact
+    fetch resolves only the item's selected offer, so a sibling lead must be
+    re-resolved to its own offer node in the fresh payload; comparing it
+    against the selected offer would reject every genuine sibling.
+    """
+
+    identity = exact_offer_identity(candidate)
+    if identity is None:
+        return None, False
+    inner = getattr(provider, "inner", provider)
+    detail_fetcher = getattr(provider, "fetch_product_detail_payload", None)
+    if not callable(detail_fetcher):
+        detail_fetcher = getattr(inner, "fetch_product_detail_payload", None)
+    if not callable(detail_fetcher):
+        return None, False
+    payload = await asyncio.wait_for(
+        detail_fetcher(identity.item_id),
+        timeout=max(1.0, float(timeout_seconds)),
+    )
+    if not sibling_offer_present(payload, identity.offer_id):
+        return None, False
+    refreshed = await asyncio.to_thread(
+        build_sibling_offer_candidate,
+        provider,
+        payload,
+        item_id=identity.item_id,
+        seed=candidate,
+        offer_id=identity.offer_id,
+    )
+    return refreshed, True
+
+
 async def live_extreme_offer_rejection_reason(candidate: Any, *, page_price: bool = False) -> str | None:
     """Refresh the exact Walmart item, offer and price right before public delivery.
 
@@ -283,9 +326,17 @@ async def live_extreme_offer_rejection_reason(candidate: Any, *, page_price: boo
         attempt_count=0,
     )
     try:
-        refreshed, status, _error = await _fetch_exact_candidate_off_loop(
-            provider, claim, timeout_seconds=6.0
-        )
+        if is_sibling_offer_candidate(candidate):
+            refreshed, sibling_present = await _fetch_refreshed_sibling_candidate(
+                provider, candidate, timeout_seconds=6.0
+            )
+            if not sibling_present:
+                return "live_offer_or_variant_changed"
+            status = "verified" if refreshed is not None else "unverified"
+        else:
+            refreshed, status, _error = await _fetch_exact_candidate_off_loop(
+                provider, claim, timeout_seconds=6.0
+            )
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -354,9 +405,17 @@ async def live_underprice_rejection_reason(candidate: Any) -> str | None:
         attempt_count=0,
     )
     try:
-        refreshed, status, _error = await _fetch_exact_candidate_off_loop(
-            provider, claim, timeout_seconds=6.0
-        )
+        if is_sibling_offer_candidate(candidate):
+            refreshed, sibling_present = await _fetch_refreshed_sibling_candidate(
+                provider, candidate, timeout_seconds=6.0
+            )
+            if not sibling_present:
+                return "live_offer_or_variant_changed"
+            status = "verified" if refreshed is not None else "unverified"
+        else:
+            refreshed, status, _error = await _fetch_exact_candidate_off_loop(
+                provider, claim, timeout_seconds=6.0
+            )
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -867,6 +926,60 @@ async def _replay_missing_guild_deliveries(
             )
             await conn.commit()
     return posted, live
+
+
+async def deliver_sibling_offer_leads(
+    bot: Any, db: Any, candidates: Any
+) -> dict[str, int]:
+    """Route exact-verified sibling offers into the opt-in extreme lead flow.
+
+    A sibling offer is a non-selected offer on an item the exact-detail
+    check already priced — another seller (including third-party sellers)
+    or another condition such as Like New — whose price can hide behind a
+    normal selected-offer price. Delivery mirrors this module's queue-fed
+    leads exactly: the same extreme/underprice card builders (with their
+    unverified-price wording — no verified markdown or percentage is ever
+    claimed for the sibling price), the same pre-send live recheck
+    re-resolved to the sibling offer itself, and DM delivery to opted-in
+    subscribers only. Sibling leads are never posted publicly, never enter
+    the item-keyed verification queue, and every existing verify/post
+    cutoff is unchanged.
+    """
+
+    totals: Counter[str] = Counter()
+    for candidate in candidates or ():
+        if not is_sibling_offer_candidate(candidate):
+            continue
+        card = build_extreme_price_card(candidate)
+        if card is not None:
+            issue = await live_extreme_offer_rejection_reason(candidate)
+        else:
+            card = build_underprice_lead_card(candidate)
+            if card is None:
+                continue
+            issue = await live_underprice_rejection_reason(candidate)
+        if issue is not None:
+            attrs = dict(getattr(candidate, "variant_attributes", None) or {})
+            log.info(
+                "Walmart sibling-offer lead rejected item=%s offer=%s reason=%s",
+                attrs.get("siblingOfferOfItemId") or "",
+                getattr(candidate, "selected_offer_id", "") or "",
+                issue,
+            )
+            continue
+        totals.update(
+            await _deliver_extreme_card_to_dm_subscribers(bot, db, card)
+        )
+    return {
+        "dm_preferences_checked": totals["dm_preferences_checked"],
+        "dm_matches": totals["dm_matches"],
+        "dm_sent": totals["dm_sent"],
+        "dm_skipped_duplicate": totals["dm_skipped_duplicate"],
+        "dm_skipped_daily_cap": totals["dm_skipped_daily_cap"],
+        "dm_skipped_diversity": totals["dm_skipped_diversity"],
+        "dm_disabled": totals["dm_disabled"],
+        "dm_errors": totals["dm_errors"],
+    }
 
 
 async def _deliver_extreme_card_to_dm_subscribers(

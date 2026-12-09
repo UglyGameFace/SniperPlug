@@ -31,6 +31,9 @@ class HPWatcherSettings:
     big_ticket_min_reference_price: float = 200.0
     price_error_min_discount_percent: int = 69
     big_ticket_offer_interval_seconds: int = 45
+    tier1_min_reference_price: float = 1000.0
+    tier1_offer_batch_size: int = 200
+    tier2_offer_interval_seconds: int = 180
     require_remote_database: bool = True
     run_once: bool = False
     user_agent: str = "SniperPlug-HP-Watcher/1.1 (+https://sniperplug.com)"
@@ -68,6 +71,18 @@ class HPWatcherSettings:
                 69,
                 minimum=50,
                 maximum=95,
+            ),
+            tier1_min_reference_price=_bounded_float(
+                "HP_TIER1_MIN_REFERENCE_PRICE",
+                1000.0,
+                minimum=200.0,
+                maximum=10000.0,
+            ),
+            tier1_offer_batch_size=_bounded_int(
+                "HP_TIER1_OFFER_BATCH_SIZE", 200, minimum=1, maximum=400
+            ),
+            tier2_offer_interval_seconds=_bounded_int(
+                "HP_TIER2_OFFER_INTERVAL_SECONDS", 180, minimum=45, maximum=3600
             ),
             big_ticket_offer_interval_seconds=_bounded_int(
                 "HP_BIG_TICKET_OFFER_INTERVAL_SECONDS",

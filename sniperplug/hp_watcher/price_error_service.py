@@ -189,16 +189,50 @@ class HPPriceErrorWatcherService(HPWatcherService):
                 f"reference_floor={self.settings.big_ticket_min_reference_price:.2f},"
                 f"discount_floor={self.settings.price_error_min_discount_percent},"
                 f"big_ticket_interval_s={self.settings.big_ticket_offer_interval_seconds},"
-                "lane=computers_fast_plans_excluded,family_attribution=v1"
+                "lane=computers_fast_plans_excluded,family_attribution=v1,"
+                f"tier1_floor={self.settings.tier1_min_reference_price:.2f},"
+                f"tier1_batch={self.settings.tier1_offer_batch_size},"
+                f"tier2_interval_s={self.settings.tier2_offer_interval_seconds}"
             ),
         )
 
     async def _process_offers(self, client: HPStoreClient) -> tuple[int, int, int, int, int]:
+        # Two rounds per cycle. Round A is Tier 1 only — computers worth
+        # at least the Tier-1 floor (default $1,000): the deals that are
+        # gone within minutes. It claims a large batch of Tier-1 families
+        # (default 200 entry IDs in one request; HP's price service was
+        # probed live 2026-12-09 returning 200/200 rows for a 200-ID
+        # request) so the whole Tier-1 pool rotates in a handful of
+        # cycles. Round B is the standard claim: Tier-2 computers
+        # ($200-999) in the protected lane, then never-seen products,
+        # then the background catalog. Tier-1 products served in round A
+        # are rescheduled before round B claims, so round B naturally
+        # flows to Tier 2 and background instead of re-claiming them.
+        totals = [0, 0, 0, 0, 0]
+        tier1_products = await claim_price_error_offer_batch(
+            self.db,
+            limit=self.settings.tier1_offer_batch_size,
+            minimum_reference_price=self.settings.big_ticket_min_reference_price,
+            tier1_min_reference_price=self.settings.tier1_min_reference_price,
+            tier1_only=True,
+        )
+        if tier1_products:
+            result = await self._process_claimed_offers(client, tier1_products)
+            totals = [total + value for total, value in zip(totals, result)]
         products = await claim_price_error_offer_batch(
             self.db,
             limit=self.settings.offer_batch_size,
             minimum_reference_price=self.settings.big_ticket_min_reference_price,
+            tier1_min_reference_price=self.settings.tier1_min_reference_price,
         )
+        if products:
+            result = await self._process_claimed_offers(client, products)
+            totals = [total + value for total, value in zip(totals, result)]
+        return tuple(totals)  # type: ignore[return-value]
+
+    async def _process_claimed_offers(
+        self, client: HPStoreClient, products: list[CatalogProduct]
+    ) -> tuple[int, int, int, int, int]:
         if not products:
             return 0, 0, 0, 0, 0
 
@@ -272,6 +306,7 @@ class HPPriceErrorWatcherService(HPWatcherService):
         verified = failures = events = confirmations = 0
         returned_ids: set[str] = set()
         big_ticket_keys: list[str] = []
+        tier2_keys: list[str] = []
         background_keys: list[str] = []
         processed_keys: set[str] = set()
 
@@ -339,10 +374,21 @@ class HPPriceErrorWatcherService(HPWatcherService):
                     markdown_interval_seconds=self.settings.markdown_offer_interval_seconds,
                 )
                 verified += 1
-                # The fast (45s) reschedule belongs to actual computers only;
-                # other big-ticket physical products keep the normal cadence.
-                fast_lane = big_ticket and is_computer_product(product)
-                (big_ticket_keys if fast_lane else background_keys).append(product.product_key)
+                # Fast reschedules belong to actual computers only, split
+                # by value: Tier 1 (>= the Tier-1 floor) keeps the tightest
+                # cadence (the big-ticket interval), Tier 2 computers get
+                # the slower Tier-2 interval, and other big-ticket physical
+                # products keep the normal cadence.
+                if big_ticket and is_computer_product(product):
+                    if (
+                        _observed_value(product, offer)
+                        >= self.settings.tier1_min_reference_price
+                    ):
+                        big_ticket_keys.append(product.product_key)
+                    else:
+                        tier2_keys.append(product.product_key)
+                else:
+                    background_keys.append(product.product_key)
 
                 if not (decision.should_publish and price_error):
                     continue
@@ -391,16 +437,35 @@ class HPPriceErrorWatcherService(HPWatcherService):
         )
         await reschedule_products(
             self.db,
+            product_keys=tier2_keys,
+            delay=timedelta(seconds=self.settings.tier2_offer_interval_seconds),
+        )
+        await reschedule_products(
+            self.db,
             product_keys=background_keys,
             delay=timedelta(minutes=self.settings.normal_offer_interval_minutes),
         )
         # Claimed siblings covered by a family request that were not the
         # attributed product are not failures — the family answered; their
         # variant simply is not the one HP currently prices for the ID.
+        # The same holds for the representative itself when the answer was
+        # attributed to a sibling: the family was served, so it takes the
+        # normal interval too (the attributed product drives any faster
+        # family cadence through its own reschedule above). Without this,
+        # an answered representative stays due and is re-claimed — and its
+        # family re-requested — on the very next claim.
+        answered_representatives = [
+            product.product_key
+            for product in representatives
+            if product.catalog_entry_id in returned_ids
+            and product.product_key not in processed_keys
+        ]
         await reschedule_products(
             self.db,
             product_keys=[
-                key for key in covered_keys if key not in processed_keys
+                key
+                for key in covered_keys + answered_representatives
+                if key not in processed_keys
             ],
             delay=timedelta(minutes=self.settings.normal_offer_interval_minutes),
         )
@@ -425,6 +490,8 @@ async def claim_price_error_offer_batch(
     *,
     limit: int,
     minimum_reference_price: float,
+    tier1_min_reference_price: float = 1000.0,
+    tier1_only: bool = False,
     now: datetime | None = None,
 ) -> list[CatalogProduct]:
     """Reserve capacity for big-ticket computers, then classify/fill fairly.
@@ -435,14 +502,26 @@ async def claim_price_error_offer_batch(
     the fast lane responsive without preventing initial catalog warm-up.
     Warranty/support/service plans are never selected at all: the owner only
     wants profitable physical products, so no polling is spent on plans.
+
+    The protected lane is value-tiered: Tier-1 computers (value at or above
+    ``tier1_min_reference_price``) claim first but are capped at three
+    quarters of the protected lane, so Tier-2 computers always keep
+    protected slots even when Tier 1 is fully due — no tier can starve
+    another. With ``tier1_only=True`` only the Tier-1 query runs (the
+    dedicated Tier-1 round of each watcher cycle).
     """
 
     conn = db.require_conn()
     resolved_now = _utc(now)
     now_iso = resolved_now.isoformat()
     threshold_cents = max(1, int(round(float(minimum_reference_price) * 100)))
+    tier1_threshold_cents = max(
+        threshold_cents,
+        int(round(float(tier1_min_reference_price) * 100)),
+    )
     total_limit = max(1, int(limit))
     protected_limit = max(1, int(total_limit * 0.75))
+    tier1_limit = max(1, int(protected_limit * 0.75))
     selected: list[CatalogProduct] = []
     selected_keys: set[str] = set()
 
@@ -482,9 +561,10 @@ async def claim_price_error_offer_batch(
         "product_key, product_url, sku, catalog_entry_id, title, image_url, "
         "current_price_cents, reference_price_cents, in_stock"
     )
-    # Protected lane: big-ticket actual computers only. Fetch every
-    # oldest-due big-ticket row and filter in Python, because the plan /
-    # computer classification lives in classify_hp_product, not in SQL.
+    # Protected lane: big-ticket actual computers only, Tier 1 first.
+    # Fetch every oldest-due big-ticket row and filter in Python, because
+    # the plan / computer classification lives in classify_hp_product, not
+    # in SQL. No fetch cap anywhere (see the starvation note in add_query).
     await add_query(
         f"""
         SELECT {columns}
@@ -499,8 +579,36 @@ async def claim_price_error_offer_batch(
           AND offer_next_check_at <= ?
         ORDER BY COALESCE(offer_checked_at, '') ASC, last_seen_at DESC
         """,
-        (threshold_cents, now_iso),
-        protected_limit,
+        (tier1_threshold_cents, now_iso),
+        total_limit if tier1_only else tier1_limit,
+        keep=is_computer_product,
+    )
+    if tier1_only:
+        return selected[:total_limit]
+
+    # Tier 2: the rest of the protected lane — computers at or above the
+    # big-ticket floor but below the Tier-1 floor. Tier 1's sub-cap above
+    # guarantees these slots exist even when Tier 1 is fully due.
+    await add_query(
+        f"""
+        SELECT {columns}
+        FROM {PRODUCT_TABLE}
+        WHERE sku <> ''
+          AND catalog_entry_id <> ''
+          AND offer_checked_at IS NOT NULL
+          AND MAX(
+                COALESCE(current_price_cents, 0),
+                COALESCE(reference_price_cents, 0)
+              ) >= ?
+          AND MAX(
+                COALESCE(current_price_cents, 0),
+                COALESCE(reference_price_cents, 0)
+              ) < ?
+          AND offer_next_check_at <= ?
+        ORDER BY COALESCE(offer_checked_at, '') ASC, last_seen_at DESC
+        """,
+        (threshold_cents, tier1_threshold_cents, now_iso),
+        protected_limit - len(selected),
         keep=is_computer_product,
     )
 
@@ -556,6 +664,19 @@ async def reschedule_products(
     await conn.commit()
 
 
+def _observed_value(product: CatalogProduct, offer: HPPriceOffer) -> float:
+    """The best trusted value signal for a product from one observation:
+    the highest of the exact current price, the structured MSRP, and the
+    retained exact price history."""
+
+    return max(
+        float(offer.current_price),
+        float(offer.msrp_price or 0.0),
+        float(product.previous_current_price or 0.0),
+        float(product.previous_reference_price or 0.0),
+    )
+
+
 def is_big_ticket_product(
     product: CatalogProduct,
     offer: HPPriceOffer,
@@ -564,13 +685,7 @@ def is_big_ticket_product(
 ) -> bool:
     if is_service_plan_product(product):
         return False
-    observed_value = max(
-        float(offer.current_price),
-        float(offer.msrp_price or 0.0),
-        float(product.previous_current_price or 0.0),
-        float(product.previous_reference_price or 0.0),
-    )
-    return observed_value >= float(minimum_reference_price)
+    return _observed_value(product, offer) >= float(minimum_reference_price)
 
 
 def is_big_ticket_price_error(

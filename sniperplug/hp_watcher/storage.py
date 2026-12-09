@@ -428,6 +428,42 @@ async def claim_products_for_offer_poll(
     return [_catalog_product(row) for row in await cursor.fetchall()]
 
 
+async def products_by_catalog_entry_ids(
+    db: Any,
+    entry_ids: Iterable[str],
+) -> dict[str, list[CatalogProduct]]:
+    """Every identified catalog product stored under each entry ID.
+
+    HP entry IDs are product families, not single SKUs: one entry ID can
+    hold dozens of catalog products (measured live 2026-12-09: 68 SKUs
+    under one ZBook family ID). The price service answers per entry ID, so
+    attributing its answer requires the whole family, not just the one
+    product that happened to be claimed.
+    """
+
+    await ensure_hp_watcher_tables(db)
+    ids = [str(value).strip() for value in dict.fromkeys(entry_ids) if str(value).strip()]
+    result: dict[str, list[CatalogProduct]] = {}
+    if not ids:
+        return result
+    conn = db.require_conn()
+    placeholders = ",".join("?" for _ in ids)
+    cursor = await conn.execute(
+        f"""
+        SELECT product_key, product_url, sku, catalog_entry_id, title, image_url,
+               current_price_cents, reference_price_cents, in_stock
+        FROM {PRODUCT_TABLE}
+        WHERE sku <> ''
+          AND catalog_entry_id IN ({placeholders})
+        """,
+        tuple(ids),
+    )
+    for row in await cursor.fetchall():
+        product = _catalog_product(row)
+        result.setdefault(product.catalog_entry_id, []).append(product)
+    return result
+
+
 async def record_exact_offer(
     db: Any,
     *,

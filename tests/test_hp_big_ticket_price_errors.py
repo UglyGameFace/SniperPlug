@@ -376,6 +376,93 @@ def test_plan_product_is_never_claimed_even_when_due_and_expensive() -> None:
     asyncio.run(run())
 
 
+def test_claim_survives_a_head_of_stale_plans_older_than_everything() -> None:
+    """Regression: plans are never claimed, so their offer_checked_at never
+    advances and they permanently age to the head of the oldest-first queue.
+    The claim must scan past more stale plans than any fetch cap and still
+    reach the computers behind them (live failure 2026-12-09: the watcher
+    starved to offers=0/0 with 921 plans holding the oldest timestamps)."""
+
+    async def run() -> None:
+        conn = await aiosqlite.connect(":memory:")
+        conn.row_factory = aiosqlite.Row
+        db = FakeDatabase(conn)
+        await ensure_hp_watcher_tables(db)
+        now = datetime(2026, 12, 9, 6, 40, tzinfo=timezone.utc)
+        plan_time = (now - timedelta(hours=2)).isoformat()
+        newer = (now - timedelta(hours=1)).isoformat()
+
+        # 700 stale plans: more than the old protected fetch cap (480) and
+        # more than the old background fetch cap (640), all oldest-first.
+        for index in range(700):
+            plan = CatalogProduct(
+                product_key=f"hp-product:stale-plan-{index}",
+                product_url=(
+                    "https://www.hp.com/us-en/shop/pdp/"
+                    f"hp-3y-premium-onsite-notebook-p-u{index:05d}e-1"
+                ),
+                sku=f"PL{index:05d}",
+                catalog_entry_id=str(10000 + index),
+                title="HP 3y Onsite Notebook",
+                image_url="",
+            )
+            await _insert_product(
+                conn, plan, price_cents=100000,
+                checked_at=plan_time, next_check_at=plan_time,
+            )
+
+        computers = []
+        for index in range(5):
+            laptop = CatalogProduct(
+                product_key=f"hp-product:queued-laptop-{index}",
+                product_url=(
+                    "https://www.hp.com/us-en/shop/pdp/"
+                    f"hp-omnibook-5-laptop-16-{index}"
+                ),
+                sku=f"LQ{index:05d}",
+                catalog_entry_id=str(20000 + index),
+                title="HP OmniBook 5 Laptop Next Gen AI 16",
+                image_url="",
+            )
+            computers.append(laptop)
+            await _insert_product(
+                conn, laptop, price_cents=100000,
+                checked_at=newer, next_check_at=newer,
+            )
+        mouse = CatalogProduct(
+            product_key="hp-product:queued-mouse",
+            product_url="https://www.hp.com/us-en/shop/pdp/hp-wireless-mouse",
+            sku="MOU999",
+            catalog_entry_id="30000",
+            title="HP Wireless Mouse",
+            image_url="",
+        )
+        await _insert_product(
+            conn, mouse, price_cents=5000,
+            checked_at=newer, next_check_at=newer,
+        )
+        await conn.commit()
+
+        claimed = await claim_price_error_offer_batch(
+            db,
+            limit=80,
+            minimum_reference_price=200.0,
+            now=now,
+        )
+        claimed_keys = [product.product_key for product in claimed]
+        # Every computer behind the plan wall is claimed, protected lane first.
+        assert claimed_keys[: len(computers)] == [
+            product.product_key for product in computers
+        ]
+        # Background slots still fill with the physical product.
+        assert mouse.product_key in claimed_keys
+        # No plan is ever claimed.
+        assert not any("stale-plan" in key for key in claimed_keys)
+        await conn.close()
+
+    asyncio.run(run())
+
+
 def test_known_big_ticket_product_gets_protected_claim_priority() -> None:
     async def run() -> None:
         conn = await aiosqlite.connect(":memory:")

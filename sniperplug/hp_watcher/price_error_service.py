@@ -382,11 +382,17 @@ async def claim_price_error_offer_batch(
         wanted: int,
         *,
         keep: Any,
-        fetch_cap: int,
     ) -> None:
         if wanted <= 0:
             return
-        cursor = await conn.execute(sql, (*params, fetch_cap))
+        # No fetch cap: rows are scanned in SQL order and filtered in Python
+        # until `wanted` keepers are found or the result set is exhausted.
+        # A capped fetch starves permanently — plans are never claimed, so
+        # their offer_checked_at never advances, they age to the head of the
+        # oldest-first queue, and once they outnumber the cap every claim
+        # returns empty (live failure 2026-12-09). The due set is a few
+        # thousand light rows, so a full scan per query is cheap.
+        cursor = await conn.execute(sql, params)
         taken = 0
         for row in await cursor.fetchall():
             if taken >= wanted or len(selected) >= total_limit:
@@ -406,8 +412,8 @@ async def claim_price_error_offer_batch(
         "product_key, product_url, sku, catalog_entry_id, title, image_url, "
         "current_price_cents, reference_price_cents, in_stock"
     )
-    # Protected lane: big-ticket actual computers only. Over-fetch the
-    # oldest-due big-ticket rows and filter in Python, because the plan /
+    # Protected lane: big-ticket actual computers only. Fetch every
+    # oldest-due big-ticket row and filter in Python, because the plan /
     # computer classification lives in classify_hp_product, not in SQL.
     await add_query(
         f"""
@@ -422,12 +428,10 @@ async def claim_price_error_offer_batch(
               ) >= ?
           AND offer_next_check_at <= ?
         ORDER BY COALESCE(offer_checked_at, '') ASC, last_seen_at DESC
-        LIMIT ?
         """,
         (threshold_cents, now_iso),
         protected_limit,
         keep=is_computer_product,
-        fetch_cap=max(protected_limit * 8, 480),
     )
 
     remaining = total_limit - len(selected)
@@ -439,12 +443,10 @@ async def claim_price_error_offer_batch(
           AND catalog_entry_id <> ''
           AND offer_checked_at IS NULL
         ORDER BY last_seen_at DESC
-        LIMIT ?
         """,
         (),
         remaining,
         keep=lambda product: not is_service_plan_product(product),
-        fetch_cap=max(remaining * 8, 320),
     )
 
     remaining = total_limit - len(selected)
@@ -456,12 +458,10 @@ async def claim_price_error_offer_batch(
           AND catalog_entry_id <> ''
           AND offer_next_check_at <= ?
         ORDER BY COALESCE(offer_checked_at, '') ASC, last_seen_at DESC
-        LIMIT ?
         """,
         (now_iso,),
         remaining,
         keep=lambda product: not is_service_plan_product(product),
-        fetch_cap=max(remaining * 8, 320),
     )
     return selected[:total_limit]
 

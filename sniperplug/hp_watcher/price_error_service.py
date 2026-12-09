@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
@@ -22,6 +23,153 @@ from sniperplug.hp_watcher.storage import (
 from sniperplug.services.verified_retailer_events import publish_verified_retailer_event
 
 
+# ---------------------------------------------------------------------------
+# Product classification for the HP deal hunt.
+#
+# The owner only wants profitable, resellable physical products. Warranty
+# plans, support plans, Care Packs and other services are out of the hunt
+# entirely: they are never claimed for offer polling and can never publish.
+# Actual computers get the protected fast lane; every other physical product
+# (printers, monitors, mice, toner, ...) stays in the normal background
+# rotation.
+#
+# Classification reads the product URL slug first because the slug is the
+# product's own store identity; catalog titles are occasionally scraped from
+# a neighbouring product (measured live: service-plan titles sitting on real
+# laptop rows and laptop titles sitting on service-plan rows). The title is
+# the fallback when the slug alone is inconclusive.
+# ---------------------------------------------------------------------------
+
+#: Phrases that mark a warranty / support / service plan. A bare "warranty"
+#: or "support" is NOT enough: real computers ship "with 3 Yr Warranty &
+#: Wolf Pro Security" in their titles and must stay in the hunt.
+PLAN_PHRASES: tuple[str, ...] = (
+    "care pack",
+    "carepack",
+    "pickup and return",
+    "pickup & return",
+    "post warranty",
+    "post-warranty",
+    "onsite",
+    "offsite",
+    "advance exchange",
+    "next business day",
+    "next bus day",
+    "next day exchange",
+    "defective media retention",
+    "hardware support",
+    "hw support",
+    "tech support",
+    "support service",
+    "service plan",
+    "protection plan",
+    "extended warranty",
+    "extended service",
+    "accidental damage",
+    "active care",
+    "tech care",
+    "foundation care",
+    "installation service",
+    "smartfriend",
+    "exchange service",
+)
+
+#: Words that mark an actual computer. Deliberately err toward inclusion:
+#: a real computer classified out of the fast lane is the failure this lane
+#: exists to prevent. Brand lines shared with printers/accessories (Envy,
+#: Pavilion, OMEN) are not markers on their own — those computers also carry
+#: a form-factor word (laptop / desktop / ...).
+COMPUTER_MARKERS: tuple[str, ...] = (
+    "laptop",
+    "notebook",
+    "desktop",
+    "workstation",
+    "all-in-one",
+    "all in one",
+    "chromebook",
+    "omnibook",
+    "elitebook",
+    "probook",
+    "zbook",
+    "victus",
+    "spectre",
+    "thin client",
+    "elitedesk",
+    "eliteboard",
+    "elitestudio",
+    "prostudio",
+    "omnistudio",
+    "zgx",
+    "mini pc",
+)
+
+
+def _normalized_text(value: str) -> str:
+    text = str(value or "").lower()
+    text = text.replace("®", " ").replace("™", " ")
+    return re.sub(r"[^a-z0-9&]+", " ", text).strip()
+
+
+def _slug_text(product_url: str) -> str:
+    slug = str(product_url or "").rsplit("/pdp/", 1)[-1]
+    slug = slug.split("?", 1)[0].split("#", 1)[0]
+    return _normalized_text(slug)
+
+
+#: Carry accessories whose names borrow the word "laptop". They are physical
+#: products (background rotation), never fast-lane computers. A real wearable
+#: PC like the "Z VR Backpack G1 Workstation" is rescued by its workstation
+#: marker, which is checked first.
+ACCESSORY_PHRASES: tuple[str, ...] = (
+    "laptop backpack",
+    "laptop sleeve",
+    "laptop bag",
+    "laptop case",
+    "laptop tote",
+    "laptop carrying",
+)
+
+
+def _classify_text(text: str) -> str | None:
+    if not text:
+        return None
+    padded = f" {text} "
+    if any(f" {phrase} " in padded or text.endswith(f" {phrase}") for phrase in PLAN_PHRASES):
+        return "plan"
+    if text.endswith(" service"):
+        # "McAfee LiveSafe - 2 Year - Service" style software services.
+        return "plan"
+    if "workstation" not in text and any(phrase in text for phrase in ACCESSORY_PHRASES):
+        return "physical"
+    if any(marker in text for marker in COMPUTER_MARKERS):
+        return "computer"
+    return None
+
+
+def classify_hp_product(title: str, product_url: str) -> str:
+    """Return "plan", "computer" or "physical" for one catalog product.
+
+    "plan" products (warranty/support/service plans) are excluded from the
+    deal hunt entirely. "computer" products own the protected fast lane.
+    Everything else is a physical product in the normal background rotation.
+    """
+
+    for text in (_slug_text(product_url), _normalized_text(title)):
+        result = _classify_text(text)
+        if result is not None:
+            return result
+    combined = f"{_slug_text(product_url)} {_normalized_text(title)}"
+    return _classify_text(combined) or "physical"
+
+
+def is_service_plan_product(product: CatalogProduct) -> bool:
+    return classify_hp_product(product.title, product.product_url) == "plan"
+
+
+def is_computer_product(product: CatalogProduct) -> bool:
+    return classify_hp_product(product.title, product.product_url) == "computer"
+
+
 class HPPriceErrorWatcherService(HPWatcherService):
     """HP watcher tuned for expensive, extreme-discount price-error alerts.
 
@@ -39,7 +187,8 @@ class HPPriceErrorWatcherService(HPWatcherService):
             (
                 f"reference_floor={self.settings.big_ticket_min_reference_price:.2f},"
                 f"discount_floor={self.settings.price_error_min_discount_percent},"
-                f"big_ticket_interval_s={self.settings.big_ticket_offer_interval_seconds}"
+                f"big_ticket_interval_s={self.settings.big_ticket_offer_interval_seconds},"
+                "lane=computers_fast_plans_excluded"
             ),
         )
 
@@ -81,6 +230,10 @@ class HPPriceErrorWatcherService(HPWatcherService):
             if product is None:
                 continue
             returned_ids.add(offer.product_id)
+            if is_service_plan_product(product):
+                # Defense in depth: plans/services are out of the hunt even
+                # if one is ever claimed — no history write, no event.
+                continue
             try:
                 big_ticket = is_big_ticket_product(
                     product,
@@ -126,7 +279,10 @@ class HPPriceErrorWatcherService(HPWatcherService):
                     markdown_interval_seconds=self.settings.markdown_offer_interval_seconds,
                 )
                 verified += 1
-                (big_ticket_keys if big_ticket else background_keys).append(product.product_key)
+                # The fast (45s) reschedule belongs to actual computers only;
+                # other big-ticket physical products keep the normal cadence.
+                fast_lane = big_ticket and is_computer_product(product)
+                (big_ticket_keys if fast_lane else background_keys).append(product.product_key)
 
                 if not (decision.should_publish and price_error):
                     continue
@@ -201,12 +357,14 @@ async def claim_price_error_offer_batch(
     minimum_reference_price: float,
     now: datetime | None = None,
 ) -> list[CatalogProduct]:
-    """Reserve capacity for known big-ticket items, then classify/fill fairly.
+    """Reserve capacity for big-ticket computers, then classify/fill fairly.
 
-    One standalone watcher process owns these claims. Known expensive products
-    are selected first, while all unused capacity immediately goes to never-seen
-    products and then the slower background catalog. That keeps the fast lane
-    responsive without preventing initial catalog warm-up.
+    One standalone watcher process owns these claims. Known expensive actual
+    computers are selected first, while all unused capacity immediately goes
+    to never-seen products and then the slower background catalog. That keeps
+    the fast lane responsive without preventing initial catalog warm-up.
+    Warranty/support/service plans are never selected at all: the owner only
+    wants profitable physical products, so no polling is spent on plans.
     """
 
     conn = db.require_conn()
@@ -218,23 +376,39 @@ async def claim_price_error_offer_batch(
     selected: list[CatalogProduct] = []
     selected_keys: set[str] = set()
 
-    async def add_query(sql: str, params: tuple[Any, ...], wanted: int) -> None:
+    async def add_query(
+        sql: str,
+        params: tuple[Any, ...],
+        wanted: int,
+        *,
+        keep: Any,
+        fetch_cap: int,
+    ) -> None:
         if wanted <= 0:
             return
-        cursor = await conn.execute(sql, params)
+        cursor = await conn.execute(sql, (*params, fetch_cap))
+        taken = 0
         for row in await cursor.fetchall():
+            if taken >= wanted or len(selected) >= total_limit:
+                break
             product = _catalog_product(row)
             if product.product_key in selected_keys:
                 continue
+            if not keep(product):
+                # Service/warranty/support plans are never claimed; the
+                # protected lane additionally keeps only actual computers.
+                continue
             selected_keys.add(product.product_key)
             selected.append(product)
-            if len(selected) >= total_limit:
-                break
+            taken += 1
 
     columns = (
         "product_key, product_url, sku, catalog_entry_id, title, image_url, "
         "current_price_cents, reference_price_cents, in_stock"
     )
+    # Protected lane: big-ticket actual computers only. Over-fetch the
+    # oldest-due big-ticket rows and filter in Python, because the plan /
+    # computer classification lives in classify_hp_product, not in SQL.
     await add_query(
         f"""
         SELECT {columns}
@@ -250,8 +424,10 @@ async def claim_price_error_offer_batch(
         ORDER BY COALESCE(offer_checked_at, '') ASC, last_seen_at DESC
         LIMIT ?
         """,
-        (threshold_cents, now_iso, protected_limit),
+        (threshold_cents, now_iso),
         protected_limit,
+        keep=is_computer_product,
+        fetch_cap=max(protected_limit * 8, 480),
     )
 
     remaining = total_limit - len(selected)
@@ -265,8 +441,10 @@ async def claim_price_error_offer_batch(
         ORDER BY last_seen_at DESC
         LIMIT ?
         """,
-        (remaining,),
+        (),
         remaining,
+        keep=lambda product: not is_service_plan_product(product),
+        fetch_cap=max(remaining * 8, 320),
     )
 
     remaining = total_limit - len(selected)
@@ -280,8 +458,10 @@ async def claim_price_error_offer_batch(
         ORDER BY COALESCE(offer_checked_at, '') ASC, last_seen_at DESC
         LIMIT ?
         """,
-        (now_iso, max(remaining * 2, remaining)),
+        (now_iso,),
         remaining,
+        keep=lambda product: not is_service_plan_product(product),
+        fetch_cap=max(remaining * 8, 320),
     )
     return selected[:total_limit]
 
@@ -312,6 +492,8 @@ def is_big_ticket_product(
     *,
     minimum_reference_price: float,
 ) -> bool:
+    if is_service_plan_product(product):
+        return False
     observed_value = max(
         float(offer.current_price),
         float(offer.msrp_price or 0.0),
@@ -328,6 +510,8 @@ def is_big_ticket_price_error(
     minimum_reference_price: float,
     minimum_discount_percent: int,
 ) -> bool:
+    if is_service_plan_product(product):
+        return False
     reference = best_price_error_reference(product, offer)
     if reference is None or reference < float(minimum_reference_price):
         return False

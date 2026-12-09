@@ -16,6 +16,7 @@ from sniperplug.hp_watcher.service import (
 from sniperplug.hp_watcher.storage import (
     PRODUCT_TABLE,
     CatalogProduct,
+    products_by_catalog_entry_ids,
     record_exact_offer,
     set_health_value,
     store_offer_failure,
@@ -188,7 +189,7 @@ class HPPriceErrorWatcherService(HPWatcherService):
                 f"reference_floor={self.settings.big_ticket_min_reference_price:.2f},"
                 f"discount_floor={self.settings.price_error_min_discount_percent},"
                 f"big_ticket_interval_s={self.settings.big_ticket_offer_interval_seconds},"
-                "lane=computers_fast_plans_excluded"
+                "lane=computers_fast_plans_excluded,family_attribution=v1"
             ),
         )
 
@@ -201,39 +202,98 @@ class HPPriceErrorWatcherService(HPWatcherService):
         if not products:
             return 0, 0, 0, 0, 0
 
-        expected = {product.catalog_entry_id: product.sku for product in products}
-        by_id = {product.catalog_entry_id: product for product in products}
+        # HP's price service answers per catalog entry ID, and an entry ID
+        # is a product FAMILY, not a single SKU: it returns exactly one row
+        # per ID, priced for whichever single variant SKU it currently maps
+        # to that ID (measured live 2026-12-09: the ZBook family ID holding
+        # 68 catalog SKUs returned only DP0Z5UA; a monitor family ID stored
+        # for 8X530AA returned only 8J9G2AA). The product pages expose no
+        # per-SKU entry ID, so the stored pairing cannot be "repaired" —
+        # instead each family is requested once and the returned row is
+        # attributed to the catalog product whose stored (entry ID, SKU)
+        # pair matches it exactly. That product was usually NOT the claimed
+        # one, which is precisely the blind set: siblings whose SKU was not
+        # the family's currently-mapped variant failed every poll with
+        # "omitted the exact claimed product identity" (581 products at
+        # >=10 consecutive failures, 749 never priced, live 2026-12-09).
+        # The identity gate is unchanged: record_exact_offer still refuses
+        # any offer whose (entry ID, SKU) does not match its product
+        # exactly, and price errors still need the independent cache-busted
+        # confirmation, which re-requests the same entry ID and must agree
+        # on the attributed product's exact SKU.
+        claimed_by_entry: dict[str, list[CatalogProduct]] = {}
+        for product in products:
+            claimed_by_entry.setdefault(product.catalog_entry_id, []).append(product)
+        representatives: list[CatalogProduct] = []
+        covered_keys: list[str] = []
+        for siblings in claimed_by_entry.values():
+            # Prefer the sibling HP priced most recently (it has a stored
+            # price) as the family's representative; the rest were covered
+            # by the same single request and are rescheduled without a
+            # failure mark.
+            siblings.sort(
+                key=lambda item: (
+                    item.previous_current_price is None,
+                    -(item.previous_current_price or 0.0),
+                )
+            )
+            representatives.append(siblings[0])
+            covered_keys.extend(item.product_key for item in siblings[1:])
+
+        requested_ids = [product.catalog_entry_id for product in representatives]
         try:
-            document = await client.fetch_price_batch(list(expected))
+            document = await client.fetch_price_batch(requested_ids)
             offers = await asyncio.to_thread(
                 parse_hp_services_price_response,
                 document.text,
-                expected_products=expected,
             )
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - keep every claimed product retryable.
             await store_offer_failure(
                 self.db,
-                product_keys=[product.product_key for product in products],
+                product_keys=[product.product_key for product in representatives],
                 error=f"{type(error).__name__}: {error}",
             )
-            return len(products), 0, len(products), 0, 0
+            await reschedule_products(
+                self.db,
+                product_keys=covered_keys,
+                delay=timedelta(minutes=self.settings.normal_offer_interval_minutes),
+            )
+            return len(representatives), 0, len(representatives), 0, 0
+
+        family = await products_by_catalog_entry_ids(self.db, requested_ids)
+        for entry_id, siblings in claimed_by_entry.items():
+            known = {item.product_key for item in family.get(entry_id, [])}
+            for item in siblings:
+                if item.product_key not in known:
+                    family.setdefault(entry_id, []).append(item)
 
         verified = failures = events = confirmations = 0
         returned_ids: set[str] = set()
         big_ticket_keys: list[str] = []
         background_keys: list[str] = []
+        processed_keys: set[str] = set()
 
         for offer in offers:
-            product = by_id.get(offer.product_id)
-            if product is None:
-                continue
             returned_ids.add(offer.product_id)
+            product = next(
+                (
+                    item
+                    for item in family.get(offer.product_id, [])
+                    if item.sku == offer.sku
+                ),
+                None,
+            )
+            if product is None or product.product_key in processed_keys:
+                # The returned variant is not a catalog product we carry,
+                # or it was already recorded from this response.
+                continue
             if is_service_plan_product(product):
                 # Defense in depth: plans/services are out of the hunt even
                 # if one is ever claimed — no history write, no event.
                 continue
+            processed_keys.add(product.product_key)
             try:
                 big_ticket = is_big_ticket_product(
                     product,
@@ -334,10 +394,20 @@ class HPPriceErrorWatcherService(HPWatcherService):
             product_keys=background_keys,
             delay=timedelta(minutes=self.settings.normal_offer_interval_minutes),
         )
+        # Claimed siblings covered by a family request that were not the
+        # attributed product are not failures — the family answered; their
+        # variant simply is not the one HP currently prices for the ID.
+        await reschedule_products(
+            self.db,
+            product_keys=[
+                key for key in covered_keys if key not in processed_keys
+            ],
+            delay=timedelta(minutes=self.settings.normal_offer_interval_minutes),
+        )
 
         missing = [
             product.product_key
-            for product in products
+            for product in representatives
             if product.catalog_entry_id not in returned_ids
         ]
         if missing:
@@ -347,7 +417,7 @@ class HPPriceErrorWatcherService(HPWatcherService):
                 product_keys=missing,
                 error="HP structured price response omitted the exact claimed product identity",
             )
-        return len(products), verified, failures, events, confirmations
+        return len(representatives), verified, failures, events, confirmations
 
 
 async def claim_price_error_offer_batch(

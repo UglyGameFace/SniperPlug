@@ -42,6 +42,7 @@ from sniperplug.services.verified_retailer_events import (
     mark_verified_retailer_event_processed,
     release_verified_retailer_event,
 )
+from sniperplug.services.walmart_fanout_health import resolve_owner_user_id
 
 
 _FANOUT_LOCK = asyncio.Lock()
@@ -72,6 +73,7 @@ class VerifiedRetailerFanoutResult:
     dm_sent: int = 0
     dm_disabled: int = 0
     dm_errors: int = 0
+    test_dm_sent: int = 0
 
     def summary_line(self) -> str:
         return (
@@ -81,7 +83,8 @@ class VerifiedRetailerFanoutResult:
             f"guild checks/posts **{self.guilds_checked}/{self.public_posts}** • "
             f"DM checked/matched/sent **{self.dm_preferences_checked}/{self.dm_matches}/{self.dm_sent}** • "
             f"DM skips duplicate/cap/diversity **{self.dm_skipped_duplicate}/{self.dm_skipped_daily_cap}/{self.dm_skipped_diversity}** • "
-            f"errors public/DM **{self.public_errors}/{self.dm_errors}**"
+            f"errors public/DM **{self.public_errors}/{self.dm_errors}** • "
+            f"test DM sent **{self.test_dm_sent}**"
         )
 
 
@@ -152,6 +155,7 @@ async def fanout_verified_retailer_events(
             "dm_sent": 0,
             "dm_disabled": 0,
             "dm_errors": 0,
+            "test_dm_sent": 0,
         }
 
         for event in events:
@@ -172,6 +176,32 @@ async def fanout_verified_retailer_events(
                 continue
 
             card = handler.build_card(event.candidate, event_key=event.event_key)
+            if _is_owner_dm_test_event(event):
+                # Owner-DM test events (deliveryScope=owner_dm_test) prove
+                # the end-to-end path without touching any guild or member:
+                # delivered to the owner only, never to public channels or
+                # preference DMs.
+                if await _deliver_owner_dm_test(bot, handler=handler, card=card, event=event):
+                    await mark_verified_retailer_event_processed(
+                        db,
+                        event_key=event.event_key,
+                        claim_token=event.claim_token,
+                        note="owner_dm_test: delivered to the owner DM only; no guild or member delivery",
+                    )
+                    totals["events_processed"] += 1
+                    totals["test_dm_sent"] += 1
+                else:
+                    release = await release_verified_retailer_event(
+                        db,
+                        event_key=event.event_key,
+                        claim_token=event.claim_token,
+                        error="owner_dm_test delivery failed",
+                    )
+                    if release.dead_lettered:
+                        totals["events_dead_lettered"] += 1
+                    else:
+                        totals["events_deferred"] += 1
+                continue
             for guild in guilds:
                 guild_id = int(guild.guild_id)
                 totals["guilds_checked"] += 1
@@ -350,6 +380,56 @@ async def fanout_verified_retailer_events(
                 totals["events_processed"] += 1
 
         return VerifiedRetailerFanoutResult(events_claimed=len(events), **totals)
+
+
+OWNER_DM_TEST_SCOPE = "owner_dm_test"
+
+
+def _is_owner_dm_test_event(event: Any) -> bool:
+    candidate = getattr(event, "candidate", None)
+    attributes = getattr(candidate, "variant_attributes", None) or {}
+    return str(attributes.get("deliveryScope") or "").strip() == OWNER_DM_TEST_SCOPE
+
+
+async def _deliver_owner_dm_test(
+    bot: Any,
+    *,
+    handler: RetailerFanoutHandler,
+    card: Any,
+    event: Any,
+) -> bool:
+    """Deliver one test event to the owner DM only. Never raises."""
+
+    try:
+        owner_id = await resolve_owner_user_id(bot)
+        if owner_id is None:
+            log.error("owner_dm_test: no owner user id configured; event=%s", event.event_key)
+            return False
+        user = bot.get_user(owner_id)
+        if user is None:
+            user = await bot.fetch_user(owner_id)
+        if user is None:
+            log.error("owner_dm_test: owner user %s not resolvable", owner_id)
+            return False
+        embed = _personal_dm_embed(
+            card,
+            "End-to-end delivery test — this is NOT a real deal.",
+            retailer_label=handler.label,
+        )
+        await user.send(
+            content=(
+                "🧪 **TEST — SniperPlug end-to-end alert test.** This is not a real "
+                "deal and nothing is actually discounted. It proves the verified-event "
+                "→ fanout → owner-DM path works. This test event was delivered to you "
+                "only: no channel post, no member DMs."
+            ),
+            embed=embed,
+        )
+        log.info("owner_dm_test delivered event=%s", event.event_key)
+        return True
+    except Exception:  # noqa: BLE001 - a failed test DM must defer, not crash fanout.
+        log.exception("owner_dm_test delivery failed event=%s", getattr(event, "event_key", "?"))
+        return False
 
 
 def _personal_dm_embed(

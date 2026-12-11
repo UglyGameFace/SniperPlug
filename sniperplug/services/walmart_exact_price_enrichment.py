@@ -401,6 +401,7 @@ def sibling_offer_candidates(
     if not selected_id:
         selected_id = _payload_selected_offer_id(payload) or ""
 
+    main_price = _payload_main_offer_price(payload, selected_id)
     siblings: list[SourceCandidate] = []
     for offer_id, node in _offer_nodes_by_id(payload).items():
         if len(siblings) >= MAX_SIBLING_OFFERS_PER_ITEM:
@@ -421,7 +422,10 @@ def sibling_offer_candidates(
             # The builder resolved a different offer than the one scoped;
             # never relabel another offer's proof as this sibling's.
             continue
-        _mark_sibling_offer(built, item_id=item_id, selected_offer_id=selected_id)
+        _mark_sibling_offer(
+            built, item_id=item_id, selected_offer_id=selected_id,
+            main_price=main_price,
+        )
         siblings.append(built)
     return siblings
 
@@ -461,7 +465,10 @@ def build_sibling_offer_candidate(
         )
         if built is None or str(getattr(built, "selected_offer_id", "") or "") != offer_id:
             return None
-        _mark_sibling_offer(built, item_id=item_id, selected_offer_id=selected_id)
+        _mark_sibling_offer(
+            built, item_id=item_id, selected_offer_id=selected_id,
+            main_price=_payload_main_offer_price(payload, selected_id),
+        )
         return built
     node = _offer_nodes_by_id(payload).get(offer_id)
     if node is None or not _node_belongs_to_item(node, item_id):
@@ -478,7 +485,10 @@ def build_sibling_offer_candidate(
     )
     if built is None or str(getattr(built, "selected_offer_id", "") or "") != offer_id:
         return None
-    _mark_sibling_offer(built, item_id=item_id, selected_offer_id=selected_id or "")
+    _mark_sibling_offer(
+        built, item_id=item_id, selected_offer_id=selected_id or "",
+        main_price=_payload_main_offer_price(payload, selected_id or ""),
+    )
     return built
 
 
@@ -699,17 +709,46 @@ def _build_offer_candidate(
     return merged
 
 
+def _payload_main_offer_price(
+    payload: dict[str, Any], selected_offer_id: str = ""
+) -> float | None:
+    """The selected (main) offer's price in a detail payload, or None.
+
+    Read from the selected offer's own node when present, else from the
+    payload root price fields. Used only as sibling-gap context: it is
+    the price a cheap sibling offer hides behind.
+    """
+    nodes = _offer_nodes_by_id(payload)
+    selected_id = selected_offer_id or _payload_selected_offer_id(payload) or ""
+    if selected_id and selected_id in nodes:
+        price = _node_price(nodes[selected_id])
+        if price is not None:
+            return price
+    for key in ("selectedOffer", "buyBoxOffer"):
+        node = payload.get(key)
+        if isinstance(node, dict):
+            price = _node_price(node)
+            if price is not None:
+                return price
+    return _positive_number(payload.get("salePrice")) or _positive_number(
+        payload.get("currentPrice")
+    )
+
+
 def _mark_sibling_offer(
     candidate: SourceCandidate,
     *,
     item_id: str,
     selected_offer_id: str,
+    main_price: float | None = None,
 ) -> None:
     attrs = dict(getattr(candidate, "variant_attributes", None) or {})
     attrs[SIBLING_OFFER_PROOF_ATTR] = "yes"
     attrs["siblingOfferOfItemId"] = str(item_id)
     if selected_offer_id:
         attrs["siblingOfferSelectedOfferId"] = str(selected_offer_id)
+    if main_price is not None and main_price > 0:
+        attrs["siblingOfferMainPrice"] = f"{main_price:.2f}"
     candidate.variant_attributes = attrs
     offer_id = str(getattr(candidate, "selected_offer_id", "") or "")
     suffix = f":sibling:{offer_id}"

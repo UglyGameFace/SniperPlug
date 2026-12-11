@@ -60,6 +60,8 @@ from sniperplug.services.walmart_extreme_price_signals import (
     is_public_consumable,
     listed_price_anomaly,
     primary_product_evidence,
+    sibling_condition,
+    sibling_gap_lead_evidence,
 )
 from sniperplug.services.underprice_lead import (
     build_underprice_lead_card,
@@ -331,7 +333,127 @@ async def _fetch_refreshed_sibling_candidate(
     return refreshed, True
 
 
-async def live_extreme_offer_rejection_reason(candidate: Any, *, page_price: bool = False) -> str | None:
+def sibling_gap_rejection_reason(candidate: Any) -> str | None:
+    """Explain why a sibling offer is not a gap lead (see signals).
+
+    Mirrors the base exact-offer checks of extreme_rejection_reason;
+    the value evidence is the sibling-vs-main-offer gap instead of a
+    list-price anomaly or the sub-$10 hardware path.
+    """
+    if candidate is None:
+        return "missing_snapshot"
+    if not is_sibling_offer_candidate(candidate):
+        return "not_sibling_offer"
+    attrs = getattr(candidate, "variant_attributes", None) or {}
+    if str(attrs.get("exactDetailPriceProof", "")).strip().lower() != "yes":
+        return "exact_price_proof_missing"
+    item_id = str(attrs.get("exactDetailItemId") or "")
+    url = getattr(candidate, "direct_product_url", None) or getattr(candidate, "product_url", "")
+    if not item_id.isdigit() or walmart_item_id_from_url(url) != item_id:
+        return "item_url_mismatch"
+    if str(getattr(candidate, "retailer", "") or "").strip().lower() != "walmart":
+        return "wrong_retailer"
+    if exact_offer_identity(candidate) is None:
+        return "offer_or_seller_proof_missing"
+    try:
+        current = float(candidate.api_current_price)
+        displayed = float(candidate.current_price)
+    except (TypeError, ValueError, OverflowError):
+        return "exact_price_missing"
+    if not (current > 0 and abs(current - displayed) < 0.01):
+        return "price_mismatch_or_over_limit"
+    if candidate.can_add_to_cart is not True:
+        return "not_cart_buyable"
+    online = str(attrs.get("availableOnline") or "").strip().lower()
+    if online in {"no", "false", "0", "off"}:
+        return "unavailable_online"
+    if candidate.is_member_only or candidate.is_checkout_price:
+        return "restricted_checkout_price"
+    if is_unavailable_stock(candidate.stock_status):
+        return "unavailable_stock"
+    title = " ".join(
+        str(value or "")
+        for value in (candidate.title, candidate.parent_title)
+    )
+    if is_accessory_title(title):
+        return "accessory_or_parts"
+    if is_public_consumable(candidate):
+        return "consumable_not_public_extreme"
+    if sibling_gap_lead_evidence(candidate) is None:
+        return "no_sibling_gap_evidence"
+    return None
+
+
+def build_sibling_gap_lead_card(candidate: Any) -> Any | None:
+    """Build the DM-only sibling gap lead card, or None.
+
+    The lead states both prices (the sibling offer and the item's main
+    offer), the seller, and the condition. It claims no was-price, no
+    discount percentage, and no verified markdown — the gap against the
+    main offer is the entire evidence.
+    """
+    if sibling_gap_rejection_reason(candidate) is not None:
+        return None
+    evidence = sibling_gap_lead_evidence(candidate)
+    if evidence is None:
+        return None
+    price, main = evidence
+    seller = str(getattr(candidate, "seller_name", None) or "the listed seller").strip()
+    condition = sibling_condition(candidate) or "new"
+    condition_label = "Like New" if condition == "like new" else (
+        "Open Box" if condition.startswith("open") else "New"
+    )
+    reasons = (
+        f"sibling offer ${price:,.2f} vs main offer ${main:,.2f} on the same item",
+        f"seller {seller} • condition {condition_label}",
+    )
+    lead = ScoutLead(
+        candidate=candidate,
+        score=max(1, round((1 - price / main) * 100)),
+        reasons=reasons,
+    )
+    card = build_scout_card(lead)
+    card.url = candidate.direct_product_url or candidate.product_url
+    card.embed.url = card.url
+    _apply_unverified_lead_style(card, candidate.title)
+    price_text = (
+        f"Sibling offer price: **${price:,.2f}** from **{seller}** "
+        f"(condition: **{condition_label}**). The item's main offer is "
+        f"**${main:,.2f}**. No verified was-price or discount percentage "
+        "is claimed."
+    )
+    for index, field in enumerate(card.embed.fields):
+        if str(field.name) == "💰 Scout price":
+            card.embed.set_field_at(
+                index,
+                name="Walmart sibling-offer price",
+                value=price_text,
+                inline=False,
+            )
+            break
+    card.embed.add_field(
+        name="Sibling offer, NOT a verified markdown",
+        value=(
+            f"A non-selected offer on this item — sold by {seller}, "
+            f"condition {condition_label} — is priced at ${price:,.2f} "
+            f"while the item's main offer is ${main:,.2f}. The gap "
+            "against the main offer is the only evidence; no original "
+            "price or discount is claimed. Recheck the exact offer, "
+            "condition, shipping and checkout price."
+        ),
+        inline=False,
+    )
+    _add_offer_condition_field(card, candidate)
+    card.embed.set_footer(
+        text="Sibling-offer lead; main-offer gap only; not a verified markdown; verify checkout"
+    )
+    card.sibling_gap_candidate = candidate
+    card.sibling_gap_lead = True
+    card.should_alert = True
+    return card
+
+
+async def live_extreme_offer_rejection_reason(candidate: Any, *, page_price: bool = False, sibling_gap: bool = False) -> str | None:
     """Refresh the exact Walmart item, offer and price right before public delivery.
 
     Invalid, changed or unavailable offers fail closed instead of forwarding a
@@ -398,6 +520,10 @@ async def live_extreme_offer_rejection_reason(candidate: Any, *, page_price: boo
     )
     if abs(old - new) > tolerance:
         return "live_price_changed"
+    if sibling_gap:
+        if sibling_gap_rejection_reason(refreshed) is not None:
+            return "live_sibling_gap_proof_invalid"
+        return None
     if page_price and not eligible_page_price_extreme_candidate(refreshed):
         return "live_page_proof_invalid"
     if not page_price and not eligible_exact_extreme_candidate(refreshed):
@@ -1076,9 +1202,19 @@ async def deliver_sibling_offer_leads(
             issue = await live_extreme_offer_rejection_reason(candidate)
         else:
             card = build_underprice_lead_card(candidate)
-            if card is None:
-                continue
-            issue = await live_underprice_rejection_reason(candidate)
+            if card is not None:
+                issue = await live_underprice_rejection_reason(candidate)
+            else:
+                # Neither existing gate sees a moderately cheap sibling
+                # behind a normal main offer (the Tab S9 shape): try the
+                # sibling-gap lead, with its own live recheck of the
+                # exact offer.
+                card = build_sibling_gap_lead_card(candidate)
+                if card is None:
+                    continue
+                issue = await live_extreme_offer_rejection_reason(
+                    candidate, sibling_gap=True
+                )
         if issue is None and conn is not None:
             # The sibling path bypassed the stable-history gate the queue
             # lanes apply; a sibling at its established everyday price is

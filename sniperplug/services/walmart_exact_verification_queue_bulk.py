@@ -12,6 +12,10 @@ from sniperplug.services.walmart_exact_price_enrichment import (
     _positive_number,
     _trusted_reference,
 )
+from sniperplug.services.walmart_comp_trigger import (
+    COMP_TRIGGER_REARM_COOLDOWN,
+    marketplace_comp_trigger,
+)
 from sniperplug.services.walmart_exact_queue_pressure import (
     load_walmart_exact_queue_pressure,
 )
@@ -85,6 +89,7 @@ class _BoundedVerificationQueueEnqueueResult(VerificationQueueEnqueueResult):
     terminal_identity_rearmed: int = 0
     verified_change_rearmed: int = 0
     snapshot_refresh_skipped: int = 0
+    comp_trigger_rearmed: int = 0
 
     def summary_line(self) -> str:
         return (
@@ -94,6 +99,7 @@ class _BoundedVerificationQueueEnqueueResult(VerificationQueueEnqueueResult):
             f"page retries rescued **{self.page_retry_rearmed}** • "
             f"terminal identity rescued **{self.terminal_identity_rearmed}** • "
             f"verified changes rearmed **{self.verified_change_rearmed}** • "
+            f"comp triggers rearmed **{self.comp_trigger_rearmed}** • "
             f"stale proof refresh skipped **{self.snapshot_refresh_skipped}** • "
             f"persisted/unchanged **{self.persisted_rows}/{self.unchanged_rows}** • "
             f"write statements **{self.write_statements}** • "
@@ -205,6 +211,11 @@ async def enqueue_walmart_exact_verification_candidates_bulk(
     Retention cleanup is intentionally not owned by discovery. The exact worker
     runs the bounded cleaner only after verified-deal fanout, so catalog enqueue
     can never put a maintenance DELETE in front of an alert that is ready to send.
+
+    A candidate whose marketplace comp triggers (see walmart_comp_trigger)
+    additionally rearms its own verified row for one fresh exact look,
+    cooldown-bounded from its last verification; pending rows need no
+    rearm because the trigger already raised their priority score.
     """
 
     if db is None:
@@ -438,6 +449,42 @@ async def enqueue_walmart_exact_verification_candidates_bulk(
 
     if write_statements:
         await conn.commit()
+
+    # Marketplace-comp rearm: a triggered candidate (cheap third-party
+    # comp, selected offer unremarkable) whose row already sits in a
+    # verified status would otherwise sleep until its ordinary recheck
+    # — the upsert above only wakes verified rows on selected-offer
+    # changes, and a comp is neither. Wake it once for a fresh exact
+    # look (the sibling-offer walk reads every offer at exact time),
+    # bounded by the trigger cooldown measured from its last
+    # verification so constant rediscovery cannot thrash the lane.
+    comp_trigger_rearmed = 0
+    rearm_cutoff = (now - COMP_TRIGGER_REARM_COOLDOWN).isoformat()
+    verified_status_placeholders = ",".join(
+        "?" for _ in _VERIFIED_REARM_STATUSES
+    )
+    for item_id, candidate in unique.items():
+        if marketplace_comp_trigger(candidate) is None:
+            continue
+        cursor = await conn.execute(
+            f"""
+            UPDATE {QUEUE_TABLE}
+            SET status = 'pending', next_attempt_at = ?, last_error = ''
+            WHERE item_id = ?
+              AND status IN ({verified_status_placeholders})
+              AND COALESCE(verified_at, '') <= ?
+            """,
+            (
+                now_iso,
+                item_id,
+                *sorted(_VERIFIED_REARM_STATUSES),
+                rearm_cutoff,
+            ),
+        )
+        comp_trigger_rearmed += max(0, int(cursor.rowcount or 0))
+    if comp_trigger_rearmed:
+        await conn.commit()
+
     pressure = await load_walmart_exact_queue_pressure(db)
     return _BoundedVerificationQueueEnqueueResult(
         discovered=discovered,
@@ -451,6 +498,7 @@ async def enqueue_walmart_exact_verification_candidates_bulk(
         terminal_identity_rearmed=terminal_identity_rearmed,
         verified_change_rearmed=verified_change_rearmed,
         snapshot_refresh_skipped=snapshot_refresh_skipped,
+        comp_trigger_rearmed=comp_trigger_rearmed,
     )
 
 

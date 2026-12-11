@@ -19,6 +19,7 @@ from sniperplug.services.autoscan_live_guild_reconciliation import (
     reconcile_live_public_alert_setups,
 )
 from sniperplug.services.hp_watcher_alarm import maybe_send_hp_watcher_alarm
+from sniperplug.services.storage_wal_guard import maybe_maintain_wal
 from sniperplug.services.verified_retailer_event_fanout import (
     fanout_verified_retailer_events,
 )
@@ -680,6 +681,9 @@ class AutoScanRunnerCog(resilient.AutoScanRunnerCog):
         # The HP watcher shares this database; its silent-failure alarm
         # rides the same cadence. Best-effort by contract (never raises).
         await maybe_send_hp_watcher_alarm(self.bot, self.bot.db)
+        # WAL truncate checkpoint + size guard ride the same cadence;
+        # the checkpoint self-throttles to its own interval inside.
+        await maybe_maintain_wal(self.bot, self.bot.db)
 
     async def _run_walmart_post_fanout_maintenance(self) -> None:
         """Run bounded retention only when no other fanout owner is active."""

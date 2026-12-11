@@ -626,6 +626,75 @@ def listed_price_anomaly(
     return None
 
 
+# ---------------------------------------------------------------------------
+# Sibling-offer gap leads
+#
+# A third-party offer can hide behind a normal main-offer price: the
+# owner's Galaxy Tab S9 Wi-Fi was bought for $330 as a Like New sibling
+# offer while the item's main offer sat at its normal price. Neither
+# existing lead gate sees that shape — the sibling is far above $10 and
+# nowhere near 20% of the list price — because both compare the price
+# only against the item's own list. The gap gate compares it against
+# the *main offer's* price instead, with the same conservatism: the
+# main offer must be substantial (>= $50), the sibling must sit at or
+# below 60% of it with at least $75 of absolute gap (the listed-anomaly
+# savings floor), the product must be independently substantial, and
+# the condition must be New, Like New, or Open Box — a damaged or
+# for-parts offer never qualifies, and neither does an accessory or a
+# consumable. The evidence is a gap, not a markdown: the lead states
+# both prices and claims no discount.
+# ---------------------------------------------------------------------------
+SIBLING_GAP_MAX_RATIO = 0.60
+SIBLING_GAP_MIN_MAIN_PRICE = 50.0
+SIBLING_GAP_MIN_SAVINGS = 75.0
+SIBLING_GAP_CONDITIONS = {"", "new", "like new", "open box", "open-box"}
+
+
+def sibling_condition(candidate: Any) -> str:
+    """The offer's own condition text, normalized for comparison."""
+    raw = str(getattr(candidate, "condition", None) or "").strip()
+    if not raw:
+        attrs = getattr(candidate, "variant_attributes", None) or {}
+        raw = str(attrs.get("selectedOfferCondition") or "").strip()
+    return " ".join(raw.lower().split())
+
+
+def sibling_gap_lead_evidence(candidate: Any) -> tuple[float, float] | None:
+    """Return (sibling price, main offer price) when a sibling offer is
+    a gap lead, else None. See the lane comment above."""
+    if candidate is None:
+        return None
+    attrs = getattr(candidate, "variant_attributes", None) or {}
+    if str(attrs.get("siblingOfferProof") or "").strip().lower() != "yes":
+        return None
+    if sibling_condition(candidate) not in SIBLING_GAP_CONDITIONS:
+        return None
+    if is_public_consumable(candidate):
+        return None
+    title = " ".join(
+        str(getattr(candidate, key, "") or "")
+        for key in ("title", "parent_title")
+    ).strip()
+    if not title or is_accessory_title(title):
+        return None
+    if public_extreme_value_evidence(candidate, trusted_reference=None) is None:
+        return None
+    price = _positive_float(
+        getattr(candidate, "api_current_price", None)
+        or getattr(candidate, "current_price", None)
+    )
+    main = _positive_float(attrs.get("siblingOfferMainPrice"))
+    if price is None or main is None:
+        return None
+    if main < SIBLING_GAP_MIN_MAIN_PRICE:
+        return None
+    if price > main * SIBLING_GAP_MAX_RATIO:
+        return None
+    if main - price < SIBLING_GAP_MIN_SAVINGS:
+        return None
+    return price, main
+
+
 def exact_price_lead_evidence(
     candidate: Any, *, trusted_reference: float | None = None
 ) -> str | None:

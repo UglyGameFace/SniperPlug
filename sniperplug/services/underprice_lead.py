@@ -64,9 +64,19 @@ Fail-closed requirements, all of them:
   2026-11-23 fire set). Consoles, phones, laptops and TVs are
   primary hardware and are not touched by the accessory screen;
 * the offer is cart-buyable, in stock, and not a member-only or
-  checkout-only price.
+  checkout-only price;
+* the candidate price is not this exact offer's own established stable
+  price: when the global offer-price memory proves the same offer
+  identity has held a stable price within a cent of the candidate price
+  across at least 3 confirmations spanning at least 24 hours, the
+  "underprice" is the item's everyday price under an inflated list, not
+  a price error, and no lead fires (the stable-history gate below; a
+  fresh first sighting has no such proof and still fires, and a genuine
+  drop below the stable price still fires).
 """
 
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sniperplug.services.stock_status import is_unavailable_stock
@@ -123,6 +133,127 @@ def _positive(value: Any) -> float | None:
     except (TypeError, ValueError, AttributeError):
         return None
     return number if number > 0 else None
+
+
+log = logging.getLogger(__name__)
+
+# --- stable-price history gate ----------------------------------------------
+#
+# The detector above compares a price only against Walmart's list price.
+# It never asked whether the price is *new*. The bot's own global
+# offer-price memory (walmart_offer_price_memory) can prove the opposite
+# of a price error: this exact offer identity (item, offer, seller,
+# variant, condition, fulfillment) has been confirmed at ~this price
+# repeatedly over a real span. An everyday price under an inflated list
+# is not a lead. The thresholds below are deliberately stricter than the
+# memory's own stable-confirmation rule (2 sightings): a lead is blocked
+# only on strong evidence — at least 3 stable confirmations spanning at
+# least 24 hours, at a stable price within one cent of the candidate.
+HISTORY_GATE_MIN_STABLE_SEEN = 3
+HISTORY_GATE_MIN_STABLE_SPAN = timedelta(hours=24)
+HISTORY_GATE_PRICE_TOLERANCE_CENTS = 1
+
+STABLE_HISTORY_REJECTION_REASON = "stable_price_history"
+
+
+def _row_value(row: Any, key: str) -> Any:
+    try:
+        return row[key]
+    except Exception:
+        if isinstance(row, dict):
+            return row.get(key)
+        return getattr(row, key, None)
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def stable_price_history_blocks(row: Any, current_price: Any) -> bool:
+    """True when an offer-memory row proves ``current_price`` is this
+    exact offer's established stable price (see the gate comment above).
+
+    Pure predicate over one ``walmart_offer_price_memory`` row (mapping
+    or row object). Missing/short evidence never blocks: a fresh first
+    sighting and a genuine drop below the stable price both return
+    False.
+    """
+
+    if row is None:
+        return False
+    current = _positive(current_price)
+    if current is None:
+        return False
+    current_cents = int(round(current * 100))
+    stable_raw = _row_value(row, "stable_price_cents")
+    if stable_raw in (None, ""):
+        return False
+    try:
+        stable_cents = int(stable_raw)
+        stable_seen = int(_row_value(row, "stable_seen_count") or 0)
+    except (TypeError, ValueError):
+        return False
+    if abs(stable_cents - current_cents) > HISTORY_GATE_PRICE_TOLERANCE_CENTS:
+        return False
+    if stable_seen < HISTORY_GATE_MIN_STABLE_SEEN:
+        return False
+    first_seen = _parse_timestamp(_row_value(row, "stable_first_seen_at"))
+    last_confirmed = _parse_timestamp(_row_value(row, "stable_last_confirmed_at"))
+    if first_seen is None or last_confirmed is None:
+        return False
+    return (last_confirmed - first_seen) >= HISTORY_GATE_MIN_STABLE_SPAN
+
+
+async def underprice_history_rejection_reason(
+    conn: Any, candidate: Any
+) -> str | None:
+    """Return the stable-history rejection reason for a lead candidate,
+    or None when the lead may proceed.
+
+    Consults the global offer-price memory for the candidate's exact
+    offer identity. No row (fresh first sighting), an identity mismatch,
+    short/thin stable evidence, a stable price different from the
+    candidate price (a genuine drop), or an unreadable memory table all
+    leave the lead untouched — the gate blocks only on positive proof
+    that the price is the offer's established everyday price.
+    """
+
+    from sniperplug.services.walmart_global_offer_memory import (
+        GLOBAL_OFFER_MEMORY_TABLE,
+        exact_offer_identity,
+    )
+    from sniperplug.services.walmart_global_offer_memory import (
+        _row_identity_matches,
+    )
+
+    identity = exact_offer_identity(candidate)
+    if identity is None:
+        return None
+    try:
+        cursor = await conn.execute(
+            f"SELECT * FROM {GLOBAL_OFFER_MEMORY_TABLE} WHERE identity_key = ?",
+            (identity.identity_key,),
+        )
+        row = await cursor.fetchone()
+    except Exception:
+        log.debug("underprice history gate: offer memory unreadable", exc_info=True)
+        return None
+    if row is None or not _row_identity_matches(row, identity):
+        return None
+    current = _positive(
+        getattr(candidate, "api_current_price", None)
+        or getattr(candidate, "current_price", None)
+    )
+    if stable_price_history_blocks(row, current):
+        return STABLE_HISTORY_REJECTION_REASON
+    return None
 
 
 def underprice_lead_reference(candidate: Any) -> float | None:

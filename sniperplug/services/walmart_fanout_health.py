@@ -640,21 +640,43 @@ async def _mark_alarm_fired(db: Any, *, now: datetime) -> None:
     await conn.commit()
 
 
+_RESOLVED_OWNER_ID_LOGGED: int | None = None
+
+
+def _note_resolved_owner_id(owner_id: int, source: str) -> int:
+    """Record a successful owner resolution, logging it once per id.
+
+    Owner DMs failing silently was the 2026-12-11 outage shape: the
+    resolved id is the one fact that separates 'wrong recipient' from
+    'recipient refuses DMs', so the first resolution of each id is
+    always in the logs.
+    """
+
+    global _RESOLVED_OWNER_ID_LOGGED
+    if _RESOLVED_OWNER_ID_LOGGED != owner_id:
+        _RESOLVED_OWNER_ID_LOGGED = owner_id
+        log.info("Resolved bot owner user id %s via %s", owner_id, source)
+    return owner_id
+
+
 async def resolve_owner_user_id(bot: Any) -> int | None:
     """Identify the bot owner's user id without any hardcoded id.
 
     Order: explicit env override, then the ids discord.py already knows
     (bot.owner_id / bot.owner_ids, populated for application owners),
-    then the application info's owner (the Discord app's owner, or the
-    owning team's owner).
+    then the application info. Inside the application info, an owning
+    TEAM's owner wins over ``info.owner``: for a team-owned app,
+    ``info.owner`` is the team's pseudo-user, not a person — DMs sent
+    to it are refused by Discord (error 50007, measured live
+    2026-12-11), while the team owner is the real account.
     """
 
     raw = os.getenv("SNIPERPLUG_OWNER_USER_ID", "").strip()
     if raw.isdigit():
-        return int(raw)
+        return _note_resolved_owner_id(int(raw), "SNIPERPLUG_OWNER_USER_ID")
     owner_id = getattr(bot, "owner_id", None)
     if isinstance(owner_id, int) and owner_id > 0:
-        return owner_id
+        return _note_resolved_owner_id(owner_id, "bot.owner_id")
     owner_ids = getattr(bot, "owner_ids", None)
     if owner_ids:
         for candidate in owner_ids:
@@ -663,7 +685,7 @@ async def resolve_owner_user_id(bot: Any) -> int | None:
             except (TypeError, ValueError):
                 continue
             if value > 0:
-                return value
+                return _note_resolved_owner_id(value, "bot.owner_ids")
     application_info = getattr(bot, "application_info", None)
     if not callable(application_info):
         return None
@@ -671,16 +693,18 @@ async def resolve_owner_user_id(bot: Any) -> int | None:
         info = await application_info()
     except Exception:
         return None
-    owner = getattr(info, "owner", None)
-    if owner is not None and getattr(owner, "id", None):
-        try:
-            return int(owner.id)
-        except (TypeError, ValueError):
-            return None
     team = getattr(info, "team", None)
     if team is not None and getattr(team, "owner_id", None):
         try:
-            return int(team.owner_id)
+            return _note_resolved_owner_id(
+                int(team.owner_id), "application team owner"
+            )
+        except (TypeError, ValueError):
+            pass
+    owner = getattr(info, "owner", None)
+    if owner is not None and getattr(owner, "id", None):
+        try:
+            return _note_resolved_owner_id(int(owner.id), "application owner")
         except (TypeError, ValueError):
             return None
     return None

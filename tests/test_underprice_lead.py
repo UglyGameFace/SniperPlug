@@ -1012,3 +1012,80 @@ async def test_fanout_stable_history_lead_is_not_dmed(monkeypatch) -> None:
         assert second["examined"] == 0
     finally:
         await conn.close()
+
+
+# ------------------------------------------------- untrusted-reference gate
+
+
+def _raised_bed_candidate(**overrides) -> SourceCandidate:
+    """Exhibit A (2026-12-11): a first-sighting garden item at $10.49
+    against a $74.00 list its own payload marked untrusted."""
+
+    base = dict(
+        source_key="walmart_exact_detail_queue",
+        retailer="Walmart",
+        title="Expert Gardener Wooden Raised Bed with Metal Texas Trellis, 2.6 cu ft",
+        product_url="https://www.walmart.com/ip/16873800784",
+        direct_product_url="https://www.walmart.com/ip/16873800784",
+        current_price=10.49,
+        api_current_price=10.49,
+        product_id="16873800784",
+        product_id_type="sku",
+        sku="16873800784",
+        selected_offer_id="6A85E30A379F3AC4AE97587D06D341B7",
+        seller_name="Walmart.com",
+        fulfillment_type="online",
+        stock_status="Available",
+        can_add_to_cart=True,
+        variant_attributes={
+            "seller": "Walmart.com",
+            "walmartSeller": "yes",
+            "exactDetailItemId": "16873800784",
+            "exactDetailPriceProof": "yes",
+            "referenceContextPrice": "74.00",
+            "referenceContextSource": "msrp",
+            "referencePriceTrusted": "no",
+            "categoryPath": (
+                "Home Page/Patio & Garden/Garden Center/"
+                "Raised Garden Beds"
+            ),
+            "availableOnline": "true",
+        },
+    )
+    base.update(overrides)
+    return SourceCandidate(**base)
+
+
+def test_untrusted_reference_blocks_exhibit_a_shape() -> None:
+    # Fresh item, extreme ratio, trusted seller — but the payload
+    # itself marks the $74 list untrusted, so no lead may fire.
+    assert underprice_lead_reference(_raised_bed_candidate()) is None
+    assert build_underprice_lead_card(_raised_bed_candidate()) is None
+
+
+def test_trusted_reference_same_shape_fires() -> None:
+    candidate = _with_attrs(
+        _raised_bed_candidate(), referencePriceTrusted="yes"
+    )
+    assert underprice_lead_reference(candidate) == 74.00
+
+
+def test_absent_trust_flag_does_not_block() -> None:
+    candidate = _raised_bed_candidate()
+    attrs = dict(candidate.variant_attributes)
+    del attrs["referencePriceTrusted"]
+    candidate.variant_attributes = attrs
+    assert underprice_lead_reference(candidate) == 74.00
+
+
+def test_untrusted_reference_flag_forms() -> None:
+    for negative in ("no", "No", "false", "0", False):
+        candidate = _with_attrs(
+            _bf2042_candidate(), referencePriceTrusted=negative
+        )
+        assert underprice_lead_reference(candidate) is None, negative
+    for positive in ("yes", "true", "1"):
+        candidate = _with_attrs(
+            _bf2042_candidate(), referencePriceTrusted=positive
+        )
+        assert underprice_lead_reference(candidate) == 69.99, positive

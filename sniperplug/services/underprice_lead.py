@@ -72,7 +72,12 @@ Fail-closed requirements, all of them:
   "underprice" is the item's everyday price under an inflated list, not
   a price error, and no lead fires (the stable-history gate below; a
   fresh first sighting has no such proof and still fires, and a genuine
-  drop below the stable price still fires).
+  drop below the stable price still fires);
+* the candidate's own exact payload does not mark its reference
+  untrusted: when the payload carries ``referencePriceTrusted`` as an
+  explicit negative, the list price this lane would rank against is
+  one Walmart's own data already disowns, so no lead fires. An absent
+  flag is not a negative — the lane's other screens still apply.
 """
 
 import logging
@@ -123,6 +128,22 @@ def trusted_lead_seller(candidate: Any) -> bool:
         ).lower().split()
     )
     return seller in PLATFORM_OWNER_SELLERS
+
+
+def reference_marked_untrusted(attrs: Any) -> bool:
+    """True when the exact payload explicitly marks its reference
+    untrusted (``referencePriceTrusted`` = no/false/0).
+
+    Only an explicit negative blocks. The flag is absent on many
+    payloads; absence is not evidence either way and never blocks.
+    """
+
+    if not isinstance(attrs, dict):
+        return False
+    raw = attrs.get("referencePriceTrusted")
+    if isinstance(raw, bool):
+        return raw is False
+    return str(raw or "").strip().lower() in {"no", "false", "0", "off"}
 
 
 def _positive(value: Any) -> float | None:
@@ -269,6 +290,8 @@ def underprice_lead_reference(candidate: Any) -> float | None:
         return None
     attrs = getattr(candidate, "variant_attributes", None) or {}
     if str(attrs.get("exactDetailPriceProof") or "").strip().lower() != "yes":
+        return None
+    if reference_marked_untrusted(attrs):
         return None
     current = _positive(
         getattr(candidate, "api_current_price", None)

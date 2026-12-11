@@ -821,3 +821,194 @@ async def test_fanout_underprice_lead_live_recheck_failure_holds_cursor(
         assert second["examined"] == 1
     finally:
         await conn.close()
+
+
+# ------------------------------------------------------- stable-history gate
+
+
+from sniperplug.services.underprice_lead import (
+    stable_price_history_blocks,
+    underprice_history_rejection_reason,
+)
+from sniperplug.services.walmart_global_offer_memory import (
+    GLOBAL_OFFER_MEMORY_TABLE,
+    ensure_global_offer_memory_table,
+    exact_offer_identity,
+)
+
+
+def _stable_row(**overrides):
+    row = {
+        "stable_price_cents": 297,
+        "stable_seen_count": 3,
+        "stable_first_seen_at": "2026-12-01T00:00:00+00:00",
+        "stable_last_confirmed_at": "2026-12-03T00:00:00+00:00",
+    }
+    row.update(overrides)
+    return row
+
+
+def test_stable_history_blocks_everyday_price() -> None:
+    # The offer has been confirmed at $2.97 three times across two
+    # days: $2.97 is its everyday price, however big the list gap looks.
+    assert stable_price_history_blocks(_stable_row(), 2.97)
+
+
+def test_stable_history_tolerates_one_cent_only() -> None:
+    assert stable_price_history_blocks(_stable_row(stable_price_cents=298), 2.97)
+    assert stable_price_history_blocks(_stable_row(stable_price_cents=296), 2.97)
+    assert not stable_price_history_blocks(_stable_row(stable_price_cents=299), 2.97)
+
+
+def test_stable_history_needs_three_confirmations() -> None:
+    assert not stable_price_history_blocks(_stable_row(stable_seen_count=2), 2.97)
+
+
+def test_stable_history_needs_a_24h_span() -> None:
+    row = _stable_row(
+        stable_first_seen_at="2026-12-01T00:00:00+00:00",
+        stable_last_confirmed_at="2026-12-01T12:00:00+00:00",
+    )
+    assert not stable_price_history_blocks(row, 2.97)
+
+
+def test_stable_history_genuine_drop_still_fires() -> None:
+    # Stable at $22.97, now $2.97: a real drop, not an everyday price.
+    assert not stable_price_history_blocks(
+        _stable_row(stable_price_cents=2297), 2.97
+    )
+
+
+def test_stable_history_missing_evidence_never_blocks() -> None:
+    assert not stable_price_history_blocks(None, 2.97)
+    assert not stable_price_history_blocks(_stable_row(stable_price_cents=None), 2.97)
+    assert not stable_price_history_blocks(
+        _stable_row(stable_first_seen_at=None, stable_last_confirmed_at=None),
+        2.97,
+    )
+
+
+async def _seed_memory_row(conn, candidate, **stable_overrides) -> None:
+    identity = exact_offer_identity(candidate)
+    assert identity is not None
+    stable = {
+        "stable_price_cents": 297,
+        "stable_seen_count": 3,
+        "stable_first_seen_at": "2026-12-01T00:00:00+00:00",
+        "stable_last_confirmed_at": "2026-12-03T00:00:00+00:00",
+    }
+    stable.update(stable_overrides)
+    now = "2026-12-03T00:00:00+00:00"
+    await conn.execute(
+        f"INSERT INTO {GLOBAL_OFFER_MEMORY_TABLE} ("
+        "identity_key, identity_version, item_id, offer_id, seller_key, "
+        "variant_key, condition_key, fulfillment_key, current_price_cents, "
+        "candidate_price_cents, candidate_seen_count, candidate_first_seen_at, "
+        "candidate_last_seen_at, stable_price_cents, stable_seen_count, "
+        "stable_first_seen_at, stable_last_confirmed_at, lowest_seen_cents, "
+        "first_seen_at, last_seen_at, last_status"
+        ") VALUES (?, 'v1', ?, ?, ?, ?, ?, ?, 297, 297, 3, ?, ?, ?, ?, ?, ?, "
+        "297, ?, ?, 'same_or_higher')",
+        (
+            identity.identity_key,
+            identity.item_id,
+            identity.offer_id,
+            identity.seller_key,
+            identity.variant_key,
+            identity.condition_key,
+            identity.fulfillment_key,
+            stable["stable_first_seen_at"],
+            stable["stable_last_confirmed_at"],
+            stable["stable_price_cents"],
+            stable["stable_seen_count"],
+            stable["stable_first_seen_at"],
+            stable["stable_last_confirmed_at"],
+            stable["stable_first_seen_at"],
+            stable["stable_last_confirmed_at"],
+        ),
+    )
+    await conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_history_gate_blocks_stable_price_lead() -> None:
+    conn = await aiosqlite.connect(":memory:")
+    conn.row_factory = aiosqlite.Row
+    try:
+        await ensure_global_offer_memory_table(SimpleNamespace(require_conn=lambda: conn))
+        candidate = _bf2042_candidate()
+        await _seed_memory_row(conn, candidate)
+        reason = await underprice_history_rejection_reason(conn, candidate)
+        assert reason == "stable_price_history"
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_history_gate_fresh_first_sighting_fires() -> None:
+    conn = await aiosqlite.connect(":memory:")
+    conn.row_factory = aiosqlite.Row
+    try:
+        await ensure_global_offer_memory_table(SimpleNamespace(require_conn=lambda: conn))
+        candidate = _bf2042_candidate()
+        # No memory row at all: the Battlefield shape, must not block.
+        assert await underprice_history_rejection_reason(conn, candidate) is None
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_history_gate_genuine_drop_fires() -> None:
+    conn = await aiosqlite.connect(":memory:")
+    conn.row_factory = aiosqlite.Row
+    try:
+        await ensure_global_offer_memory_table(SimpleNamespace(require_conn=lambda: conn))
+        candidate = _bf2042_candidate()
+        await _seed_memory_row(conn, candidate, stable_price_cents=2297)
+        assert await underprice_history_rejection_reason(conn, candidate) is None
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_fanout_stable_history_lead_is_not_dmed(monkeypatch) -> None:
+    from sniperplug.services import dm_deal_alerts as alerts
+    from sniperplug.services import dm_delivery_policy as policy
+
+    alerts._SCHEMA_READY = False
+    policy._SCHEMA_READY = False
+
+    conn = await aiosqlite.connect(":memory:")
+    conn.row_factory = aiosqlite.Row
+    db = SimpleNamespace(require_conn=lambda: conn)
+    user = _FakeUser()
+    try:
+        await ensure_walmart_exact_verification_queue(db)
+        await ensure_global_offer_memory_table(db)
+        await extreme.ensure_extreme_tables(db)
+        await save_dm_deal_alert_preference(db, _felix_pref())
+
+        now = datetime.now(timezone.utc).isoformat()
+        candidate = _bf2042_candidate()
+        await _seed_memory_row(conn, candidate)
+        await conn.execute(
+            f"INSERT INTO {QUEUE_TABLE} "
+            "(item_id, first_seen_at, last_seen_at, next_attempt_at, "
+            "status, verified_at, exact_current_cents, snapshot_json) "
+            "VALUES (?, ?, ?, ?, 'verified_no_reference', ?, 297, ?)",
+            (ITEM_ID, now, now, now, now, _candidate_snapshot(candidate)),
+        )
+        await conn.commit()
+        bot = SimpleNamespace(db=db, get_user=lambda user_id: user, fetch_user=None)
+
+        first = await extreme.fanout_recent_extreme_walmart_prices(bot)
+        second = await extreme.fanout_recent_extreme_walmart_prices(bot)
+
+        # The everyday-price lead is consumed without a DM, and the
+        # cursor advances (a proven-stable price is not retried).
+        assert first["dm_sent"] == 0
+        assert user.sent == []
+        assert first["examined"] == 1
+        assert second["examined"] == 0
+    finally:
+        await conn.close()

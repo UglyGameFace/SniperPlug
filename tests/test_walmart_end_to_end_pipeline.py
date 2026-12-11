@@ -60,7 +60,7 @@ async def test_one_dollar_tablet_without_trusted_reference_is_opt_in_exact_lead(
         assert (await p.queue_row(9001))["status"] == "verified_no_reference"
         assert len(p.posts(opted)) == 1
         embed = p.posts(opted)[0]
-        assert embed.title.startswith("Extreme exact-price find")
+        assert embed.title.startswith("⚠️ UNVERIFIED LEAD — not a verified deal:")
         # No fabricated percentage; Walmart's list price shown only as context.
         assert "% off" not in _text(embed)
         assert "not a verified" in _text(embed)
@@ -101,7 +101,7 @@ async def test_listed_price_anomaly_posts_only_for_guarded_goods(tmp_path, monke
         posts = p.posts()
         assert len(posts) == posts_expected
         if posts_expected:
-            assert posts[0].title.startswith("Extreme exact-price find")
+            assert posts[0].title.startswith("⚠️ UNVERIFIED LEAD — not a verified deal:")
             # No fabricated percentage; Walmart's list price shown only as context.
             assert "% off" not in _text(posts[0])
             assert "not a verified" in _text(posts[0])
@@ -547,7 +547,7 @@ async def test_listed_price_anomaly_posts_for_substantial_walmart_sold_goods(tmp
         # see test_walmart_sold_msrp_inflated_goods_never_post.
         posts = p.posts()
         assert len(posts) == 1
-        assert posts[0].title.startswith("Extreme exact-price find")
+        assert posts[0].title.startswith("⚠️ UNVERIFIED LEAD — not a verified deal:")
         # No fabricated percentage; Walmart's list price shown only as context.
         assert "% off" not in _text(posts[0])
         assert "not a verified" in _text(posts[0])

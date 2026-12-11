@@ -173,7 +173,7 @@ def test_dynamic_extreme_value_signals_prioritize_any_brand_and_reject_junk() ->
     assert not is_priority_extreme_discovery(
         baseline, current_price=1.0, trusted_reference=None,
     )
-    assert extreme.extreme_rejection_reason(baseline) == "not_recognized_primary_product"
+    assert extreme.extreme_rejection_reason(baseline) == "consumable_not_public_extreme"
 
     # Pricing alone, a misleading electronics category, or a cheap device-
     # branded accessory never qualifies a public extreme alert.
@@ -308,7 +308,7 @@ def test_listed_price_anomaly_qualifies_over_ten_dollar_exact_price() -> None:
         title="Laundry Detergent 100 oz",
         variant_attributes={**base.variant_attributes, "msrp": "599.00"},
     )
-    assert extreme.extreme_rejection_reason(detergent) == "price_mismatch_or_over_limit"
+    assert extreme.extreme_rejection_reason(detergent) == "consumable_not_public_extreme"
     handbag = replace(
         base,
         title="Women's Leather Handbag",
@@ -622,7 +622,7 @@ def test_extreme_rejection_reasons_match_sender_eligibility_without_softening() 
     cases = (
         (base, None),
         (replace(base, title="Samsung Galaxy S24 FE Case"), "accessory_or_parts"),
-        (replace(base, title="Crest 3D White toothpaste"), "not_recognized_primary_product"),
+        (replace(base, title="Crest 3D White toothpaste"), "consumable_not_public_extreme"),
         (replace(base, can_add_to_cart=False), "not_cart_buyable"),
         (replace(base, stock_status="Out of stock"), "unavailable_stock"),
         (replace(base, selected_offer_id=None), "offer_or_seller_proof_missing"),

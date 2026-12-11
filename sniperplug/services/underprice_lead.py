@@ -374,13 +374,22 @@ def build_underprice_lead_card(candidate: Any) -> Any | None:
     )
     lead = ScoutLead(
         candidate=candidate,
-        score=70,
+        score=max(1, round((1 - current / listed) * 100)),
         reasons=("first-party underprice lead", evidence),
     )
     card = build_scout_card(lead)
     card.url = getattr(candidate, "direct_product_url", None) or candidate.product_url
     card.embed.url = card.url
-    card.embed.title = "Underprice lead: " + str(candidate.title or "")[:155]
+    # Unverified leads never borrow the verified-deal look: orange, not
+    # the scout teal or the verified-markdown green, and the title leads
+    # with the unverified status.
+    import discord
+
+    card.embed.color = discord.Color.orange()
+    card.embed.title = (
+        "⚠️ UNVERIFIED LEAD — not a verified deal: "
+        + str(candidate.title or "")[:140]
+    )
     # The scout card derives a % from any raw reference it finds; an
     # underprice lead must never present that as a verified discount.
     # Strip every scout price field and replace it with the lead facts.
@@ -395,6 +404,14 @@ def build_underprice_lead_card(candidate: Any) -> Any | None:
         f"Value evidence: {evidence}.",
         f"Seller: {str(getattr(candidate, 'seller_name', None) or 'Walmart').strip()} "
         "(first-party / platform-owner store).",
+        *(
+            [
+                f"Condition: {str(getattr(candidate, 'condition')).strip()} — "
+                "the price above is for this condition, not for a new item."
+            ]
+            if str(getattr(candidate, "condition", None) or "").strip()
+            else []
+        ),
         (
             "This looks like a possible price error, but a low price "
             "against a list price can also be a deliberate deep discount. "

@@ -57,6 +57,7 @@ from sniperplug.services.walmart_extreme_price_signals import (
     WALMART_FIRST_PARTY_SELLERS,
     exact_price_lead_evidence,
     is_accessory_title,
+    is_public_consumable,
     listed_price_anomaly,
     primary_product_evidence,
 )
@@ -122,7 +123,32 @@ def extreme_rejection_reason(candidate: Any) -> str | None:
     )
     if is_accessory_title(title):
         return "accessory_or_parts"
+    if is_public_consumable(candidate):
+        # Consumables (food, grocery, cleaning, health consumables, baby
+        # formula) are not high-value resale/keep products and Walmart's
+        # list prices for them are routinely fictional: an Enfamil formula
+        # tub at its everyday $45.97 posted publicly on 2026-12-11 against
+        # a $249.99 returned list. Verified markdowns on these goods use
+        # the separate verified lane and are unaffected.
+        return "consumable_not_public_extreme"
     trusted_reference = _trusted_reference(candidate)
+    anomaly = (
+        listed_price_anomaly(candidate)
+        if current > MAX_PRICE_CENTS / 100
+        else None
+    )
+    # Note on the untrusted-reference flag: in this pipeline
+    # ``referencePriceTrusted=no`` means "the only reference is an
+    # msrp/list context price, not a trusted was-price" — the enrichment
+    # sets it on essentially every listed-anomaly candidate and keeps
+    # the context price *for* these leads. It therefore cannot block
+    # the anomaly path without deleting the guarded lane outright
+    # (substantial Walmart-sold goods at <=20% of list, proven
+    # end-to-end). What the flag does gate here is trusted-reference
+    # evidence: ``is_trusted_price_error`` requires the flag to be
+    # explicitly trusted, so an untrusted reference never qualifies an
+    # item on its own. The underprice lane's stricter #399 block is
+    # unchanged for its own DM-only path.
     if exact_price_lead_evidence(
         candidate, trusted_reference=trusted_reference
     ) is not None:
@@ -130,7 +156,7 @@ def extreme_rejection_reason(candidate: Any) -> str | None:
     if current > MAX_PRICE_CENTS / 100:
         # Above $10 the only accepted evidence is an extreme anomaly against
         # Walmart's own listed price; nothing else is claimed for pricier items.
-        if listed_price_anomaly(candidate) is not None:
+        if anomaly is not None:
             return None
         return "price_mismatch_or_over_limit"
     if primary_product_evidence(
@@ -189,6 +215,8 @@ def page_price_rejection_reason(candidate: Any) -> str | None:
     )
     if is_accessory_title(title):
         return "accessory_or_parts"
+    if is_public_consumable(candidate):
+        return "consumable_not_public_extreme"
     # Above $10 a page price qualifies only as an extreme anomaly against
     # Walmart's own listed price, exactly as for API-priced rows (#322):
     # the candidate snapshot may still carry the API's list/MSRP price
@@ -449,16 +477,83 @@ async def live_underprice_rejection_reason(candidate: Any) -> str | None:
     return None
 
 
+# Unverified leads must never borrow the verified-deal look. Verified
+# markdowns post green (walmart_global_deal_fanout); every unverified lead
+# card built in this module — public extreme, page-price, and the sibling
+# offers routed through these builders — is orange and leads its title
+# with the unverified status, with no "find"/"deal" bargain wording.
+UNVERIFIED_LEAD_COLOR = discord.Color.orange()
+UNVERIFIED_LEAD_TITLE_PREFIX = "⚠️ UNVERIFIED LEAD — not a verified deal: "
+
+
+def _apply_unverified_lead_style(card: Any, title_body: str) -> None:
+    card.embed.color = UNVERIFIED_LEAD_COLOR
+    card.embed.title = UNVERIFIED_LEAD_TITLE_PREFIX + str(title_body or "")[:140]
+
+
+def _offer_condition_label(candidate: Any) -> str:
+    condition = str(getattr(candidate, "condition", None) or "").strip()
+    if condition:
+        return condition
+    attrs = getattr(candidate, "variant_attributes", None) or {}
+    return str(attrs.get("selectedOfferCondition") or "").strip()
+
+
+def _add_offer_condition_field(card: Any, candidate: Any) -> None:
+    """Label the exact offer's condition on the card when it is known.
+
+    A Like New / Open Box offer must never read as a new item: the
+    condition is part of the lead's facts, next to the seller.
+    """
+    condition = _offer_condition_label(candidate)
+    if not condition:
+        return
+    card.embed.add_field(
+        name="Offer condition",
+        value=(
+            f"**{condition}** — sold by "
+            f"{str(getattr(candidate, 'seller_name', None) or 'the listed seller').strip()}. "
+            "The price above is for this condition, not for a new item."
+        ),
+        inline=False,
+    )
+
+
 def build_extreme_price_card(candidate: Any) -> Any | None:
     if not eligible_exact_extreme_candidate(candidate):
         return None
     current_price = float(candidate.api_current_price)
-    reasons = ("high-value product type", "official Walmart exact-item price")
-    lead = ScoutLead(candidate=candidate, score=70, reasons=reasons)
+    # Evidence precedence mirrors the eligibility gate: a sub-$10
+    # substantial product qualifies on its own product type and must not
+    # borrow the (unverified) list price as its stated evidence, even
+    # when a list price happens to be present.
+    listed = (
+        listed_price_anomaly(candidate)
+        if current_price > MAX_PRICE_CENTS / 100
+        else None
+    )
+    if listed is not None:
+        # The card states the actual evidence that qualified it — the
+        # specific anomaly — never a generic "high-value product type".
+        evidence = (
+            f"exact price ${current_price:,.2f} is at or below 20% of "
+            f"Walmart's listed price ${listed:,.2f} for this item "
+            "(list price unverified)"
+        )
+        score = max(1, round((1 - current_price / listed) * 100))
+    else:
+        evidence = (
+            f"substantial primary product at an exact-verified price of "
+            f"${current_price:,.2f}, at or below the $10 extreme-lead "
+            "ceiling; no reference price is claimed"
+        )
+        score = max(1, round(100 - current_price * 5))
+    reasons = (evidence, "official Walmart exact-item price")
+    lead = ScoutLead(candidate=candidate, score=score, reasons=reasons)
     card = build_scout_card(lead)
     card.url = candidate.direct_product_url or candidate.product_url
     card.embed.url = card.url
-    card.embed.title = "Extreme exact-price find: " + str(candidate.title or "")[:155]
+    _apply_unverified_lead_style(card, candidate.title)
     # The private scout may show an untrusted raw MSRP. Replace it with exactly
     # what was verified, and never derive a discount percentage from it.
     price_text = (
@@ -485,6 +580,7 @@ def build_extreme_price_card(candidate: Any) -> Any | None:
         ),
         inline=False,
     )
+    _add_offer_condition_field(card, candidate)
     card.embed.set_footer(text="Extreme exact-price lead; original price unverified; verify checkout")
     card.extreme_exact_candidate = candidate
     card.should_alert = True
@@ -519,15 +615,30 @@ def build_page_price_extreme_card(candidate: Any) -> Any | None:
     page_price = page_observed_price(candidate)
     if page_price is None:
         return None
+    page_anomaly = listed_price_anomaly(candidate, current_price=page_price)
+    if page_anomaly is not None:
+        evidence = (
+            f"page-observed price ${page_price:,.2f} is at or below 20% of "
+            f"Walmart's listed price ${page_anomaly:,.2f} for this item "
+            "(list price unverified)"
+        )
+        score = max(1, round((1 - page_price / page_anomaly) * 100))
+    else:
+        evidence = (
+            f"substantial primary product with a page-observed price of "
+            f"${page_price:,.2f}, at or below the $10 extreme-lead ceiling; "
+            "no reference price is claimed"
+        )
+        score = max(1, round(100 - page_price * 5))
     lead = ScoutLead(
         candidate=candidate,
-        score=70,
-        reasons=("page-observed price, not API-verified", "high-value product type"),
+        score=score,
+        reasons=("page-observed price, not API-verified", evidence),
     )
     card = build_scout_card(lead)
     card.url = candidate.direct_product_url or candidate.product_url
     card.embed.url = card.url
-    card.embed.title = "Page-observed price find: " + str(candidate.title or "")[:155]
+    _apply_unverified_lead_style(card, candidate.title)
     price_text = (
         f"Page-observed price: **${page_price:,.2f}**. Walmart's product page "
         "showed this price for this seller/offer/variant, but the official "
@@ -570,6 +681,7 @@ def build_page_price_extreme_card(candidate: Any) -> Any | None:
             ),
             inline=False,
         )
+    _add_offer_condition_field(card, candidate)
     card.embed.set_footer(text="Page-observed price lead; API price unverified; verify checkout")
     card.page_price_candidate = candidate
     # Durable lane marker: survives even if the candidate proof is stripped,
@@ -888,6 +1000,13 @@ async def _replay_missing_guild_deliveries(
             else:
                 card = None
             if card is not None:
+                history_issue = await underprice_history_rejection_reason(
+                    conn, replay_candidate
+                )
+                if history_issue is not None:
+                    log.info("Walmart extreme replay rejected item=%s reason=%s", item_id, history_issue)
+                    card = None
+            if card is not None:
                 issue = await live_extreme_offer_rejection_reason(
                     replay_candidate,
                     page_price=str(_row_get(current, "status", 2)) == VERIFIED_PAGE_PRICE_STATUS,
@@ -948,6 +1067,7 @@ async def deliver_sibling_offer_leads(
     """
 
     totals: Counter[str] = Counter()
+    conn = db.require_conn() if getattr(db, "require_conn", None) is not None else None
     for candidate in candidates or ():
         if not is_sibling_offer_candidate(candidate):
             continue
@@ -959,6 +1079,11 @@ async def deliver_sibling_offer_leads(
             if card is None:
                 continue
             issue = await live_underprice_rejection_reason(candidate)
+        if issue is None and conn is not None:
+            # The sibling path bypassed the stable-history gate the queue
+            # lanes apply; a sibling at its established everyday price is
+            # not a lead either.
+            issue = await underprice_history_rejection_reason(conn, candidate)
         if issue is not None:
             attrs = dict(getattr(candidate, "variant_attributes", None) or {})
             log.info(
@@ -1238,6 +1363,20 @@ async def fanout_recent_extreme_walmart_prices(bot: Any) -> dict[str, int]:
                     next_cursor = (verified_at, item_id)
                     continue
             if card is not None:
+                # Stable-history gate, same as the underprice DM lane:
+                # if the bot's own offer memory proves this price is the
+                # offer's established everyday price, the lead is an
+                # everyday price, not an anomaly, and never posts publicly.
+                history_issue = await underprice_history_rejection_reason(
+                    conn, candidate
+                )
+                if history_issue is not None:
+                    log.info(
+                        "Walmart extreme lead rejected item=%s reason=%s",
+                        item_id, history_issue,
+                    )
+                    next_cursor = (verified_at, item_id)
+                    continue
                 issue = await live_extreme_offer_rejection_reason(
                     candidate, page_price=status == VERIFIED_PAGE_PRICE_STATUS
                 )

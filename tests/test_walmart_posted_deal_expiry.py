@@ -192,11 +192,11 @@ async def test_extreme_lane_post_is_also_retired(tmp_path, monkeypatch):
     tab = walmart_item(9812, 'Samsung Galaxy Tab S11 11" 128GB Wi-Fi Tablet', 1.00, msrp=799.99)
     p = await _posted(tmp_path, monkeypatch, tab, extreme=True, query="galaxy tab s11")
     try:
-        assert p.messages()[0].embeds[0].title.startswith("Extreme exact-price find")
+        assert p.messages()[0].embeds[0].title.startswith("⚠️ UNVERIFIED LEAD — not a verified deal:")
         p.api.set_price(tab["itemId"], 799.99)
         result = await p.sweep_expired_posts()
         assert result.expired == 1
-        assert p.messages()[0].embeds[0].title.startswith("⛔ EXPIRED — Extreme")
+        assert p.messages()[0].embeds[0].title.startswith("⛔ EXPIRED — ⚠️ UNVERIFIED LEAD")
     finally:
         await p.close()
 

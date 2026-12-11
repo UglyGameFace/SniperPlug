@@ -265,6 +265,51 @@ FOOD_GROCERY_CATEGORY = re.compile(
     r"(?:^|/)\s*(?:food|grocery|groceries|pantry)\s*(?:/|$)",
     re.IGNORECASE,
 )
+# Consumables as a class — food, grocery, cleaning, health consumables and
+# baby formula — are never high-value resale/keep products, and Walmart's
+# list prices for them are routinely fictional. Observed live 2026-12-11:
+# an Enfamil A.R. baby formula tub (SKU 15747425) at its everyday $45.97
+# posted publicly as an "Extreme exact-price find" because a $249.99
+# returned list price cleared the anomaly ratio and no screen covered
+# formula (its categoryPath sits under Baby, not Food). The public
+# extreme lane therefore rejects the whole consumable class on title AND
+# category, on exact price and on listed-price anomaly alike. A genuine
+# verified markdown on these goods is unaffected: that lane uses a
+# verified was-price, not an exact price or a list price.
+PUBLIC_CONSUMABLE_GOODS = re.compile(
+    r"\b(?:baby\s*formula|infant\s*formula|formula\s*(?:powder|milk)|"
+    r"baby\s*food|baby\s*cereal)\b",
+    re.IGNORECASE,
+)
+PUBLIC_CONSUMABLE_CATEGORY = re.compile(
+    r"(?:^|/)\s*(?:baby\s*formula|formula\s*feeding|baby\s*food|"
+    r"household\s*essentials)\s*(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def is_public_consumable(candidate: Any) -> bool:
+    """True when the item is a consumable the public extreme lane must
+    never post on exact-price or listed-price evidence alone."""
+    if candidate is None:
+        return False
+    title = " ".join(
+        str(getattr(candidate, key, "") or "")
+        for key in ("title", "parent_title")
+    ).strip()
+    attrs = getattr(candidate, "variant_attributes", None) or {}
+    category = str(attrs.get("categoryPath") or attrs.get("category") or "")
+    return bool(
+        PUBLIC_CONSUMABLE_GOODS.search(title)
+        or PUBLIC_CONSUMABLE_CATEGORY.search(category)
+        or CHEAP_CONSUMABLE.search(title)
+        or FOOD_GROCERY_GOODS.search(title)
+        or FOOD_GROCERY_CATEGORY.search(category)
+        or CLEANING_CHEMICAL_GOODS.search(title)
+        or CLEANING_CHEMICAL_GOODS.search(category)
+        or HEALTH_CONSUMABLE_GOODS.search(title)
+        or HEALTH_CONSUMABLE_CATEGORY.search(category)
+    )
 # Cleaning and household chemicals: bleach, drain openers and bulk
 # cleaners carry the same fictional-list pattern — observed live
 # 2026-11-23: four Clorox bleach listings at $3.98–$6.26 against lists
@@ -536,6 +581,7 @@ def listed_price_anomaly(
     if (
         not title
         or is_accessory_title(title)
+        or is_public_consumable(candidate)
         or NON_HARDWARE_PUBLIC_LEADS.search(" ".join((title, source_type, fulfillment)))
         or CHEAP_CONSUMABLE.search(title)
         # Round 4: screen the audio-headset class BEFORE the hardware
@@ -595,6 +641,8 @@ def exact_price_lead_evidence(
         return None
     current = _positive_float(getattr(candidate, "api_current_price", None))
     if current is None or current > ABSOLUTE_EXTREME_MAX_PRICE:
+        return None
+    if is_public_consumable(candidate):
         return None
     if primary_product_evidence(candidate, trusted_reference=trusted_reference) is None:
         return None
@@ -676,6 +724,7 @@ def public_extreme_value_evidence(
     if (
         not title
         or is_accessory_title(title)
+        or is_public_consumable(candidate)
         or NON_HARDWARE_PUBLIC_LEADS.search(" ".join((title, source_type, fulfillment)))
     ):
         return None

@@ -537,7 +537,7 @@ def test_card_is_labelled_speculative_and_claims_no_discount() -> None:
     assert card is not None
     assert card.underprice_lead is True
     assert card.should_alert is True
-    assert card.embed.title.startswith("Underprice lead:")
+    assert card.embed.title.startswith("⚠️ UNVERIFIED LEAD — not a verified deal:")
     text = " ".join(
         [str(card.embed.title), str(card.embed.footer.text or "")]
         + [f"{f.name} {f.value}" for f in card.embed.fields]

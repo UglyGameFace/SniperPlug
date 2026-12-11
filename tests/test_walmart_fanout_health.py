@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import aiosqlite
 import pytest
@@ -433,3 +434,79 @@ async def test_health_embed_shows_turnaway_reasons(tmp_path, monkeypatch):
         assert "skipped_not_alertable" not in value
     finally:
         await p.close()
+
+
+class _AppInfoBot:
+    """Bot with no owner_id of its own; resolution must use app info."""
+
+    owner_id = None
+    owner_ids = None
+
+    def __init__(self, info):
+        self._info = info
+
+    async def application_info(self):
+        return self._info
+
+
+def test_resolve_owner_team_owned_app_uses_team_owner(monkeypatch) -> None:
+    async def run() -> None:
+        monkeypatch.delenv("SNIPERPLUG_OWNER_USER_ID", raising=False)
+        # Team-owned app: info.owner is the team pseudo-user; the team
+        # owner is the real person (the 2026-12-11 50007 shape).
+        info = SimpleNamespace(
+            owner=SimpleNamespace(id=1450835224651894784),
+            team=SimpleNamespace(owner_id=629459300854661120),
+        )
+        assert await resolve_owner_user_id(_AppInfoBot(info)) == 629459300854661120
+
+    asyncio.run(run())
+
+
+def test_resolve_owner_non_team_app_uses_app_owner(monkeypatch) -> None:
+    async def run() -> None:
+        monkeypatch.delenv("SNIPERPLUG_OWNER_USER_ID", raising=False)
+        info = SimpleNamespace(
+            owner=SimpleNamespace(id=555000111), team=None
+        )
+        assert await resolve_owner_user_id(_AppInfoBot(info)) == 555000111
+
+    asyncio.run(run())
+
+
+def test_resolve_owner_env_still_wins_over_team(monkeypatch) -> None:
+    async def run() -> None:
+        monkeypatch.setenv("SNIPERPLUG_OWNER_USER_ID", "777")
+        info = SimpleNamespace(
+            owner=SimpleNamespace(id=1450835224651894784),
+            team=SimpleNamespace(owner_id=629459300854661120),
+        )
+        assert await resolve_owner_user_id(_AppInfoBot(info)) == 777
+
+    asyncio.run(run())
+
+
+def test_resolve_owner_logs_resolved_id_once(monkeypatch, caplog) -> None:
+    import logging as _logging
+
+    import sniperplug.services.walmart_fanout_health as health
+
+    async def run() -> None:
+        monkeypatch.delenv("SNIPERPLUG_OWNER_USER_ID", raising=False)
+        health._RESOLVED_OWNER_ID_LOGGED = None
+        info = SimpleNamespace(
+            owner=SimpleNamespace(id=1450835224651894784),
+            team=SimpleNamespace(owner_id=629459300854661120),
+        )
+        bot = _AppInfoBot(info)
+        with caplog.at_level(_logging.INFO, logger="sniperplug.autoscan.fanout"):
+            assert await resolve_owner_user_id(bot) == 629459300854661120
+            assert await resolve_owner_user_id(bot) == 629459300854661120
+        lines = [
+            r.message for r in caplog.records if "owner user id" in r.message
+        ]
+        assert lines == [
+            "Resolved bot owner user id 629459300854661120 via application team owner"
+        ]
+
+    asyncio.run(run())

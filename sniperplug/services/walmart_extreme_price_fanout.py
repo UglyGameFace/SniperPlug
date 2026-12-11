@@ -62,6 +62,7 @@ from sniperplug.services.walmart_extreme_price_signals import (
 )
 from sniperplug.services.underprice_lead import (
     build_underprice_lead_card,
+    underprice_history_rejection_reason,
     underprice_lead_reference,
 )
 from sniperplug.services.stock_status import is_unavailable_stock
@@ -1199,6 +1200,20 @@ async def fanout_recent_extreme_walmart_prices(bot: Any) -> dict[str, int]:
                 # extreme leads when no guild opted into the public lane.
                 lead_card = build_underprice_lead_card(candidate)
                 if lead_card is not None:
+                    # Stable-history gate (local, cheap) before the live
+                    # recheck: if the bot's own offer memory proves this
+                    # price is the offer's established everyday price,
+                    # the lead is an inflated list price, not an error.
+                    history_issue = await underprice_history_rejection_reason(
+                        conn, candidate
+                    )
+                    if history_issue is not None:
+                        log.info(
+                            "Walmart underprice lead rejected item=%s reason=%s",
+                            item_id, history_issue,
+                        )
+                        next_cursor = (verified_at, item_id)
+                        continue
                     issue = await live_underprice_rejection_reason(candidate)
                     if issue is not None:
                         log.info(

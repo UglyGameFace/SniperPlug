@@ -18,6 +18,7 @@ from sniperplug.services.autoscan_live_guild_reconciliation import (
     list_live_public_alert_guilds,
     reconcile_live_public_alert_setups,
 )
+from sniperplug.services.hp_daily_proof import maybe_send_hp_daily_proof
 from sniperplug.services.hp_watcher_alarm import maybe_send_hp_watcher_alarm
 from sniperplug.services.storage_wal_guard import maybe_maintain_wal
 from sniperplug.services.verified_retailer_event_fanout import (
@@ -684,6 +685,8 @@ class AutoScanRunnerCog(resilient.AutoScanRunnerCog):
         # WAL truncate checkpoint + size guard ride the same cadence;
         # the checkpoint self-throttles to its own interval inside.
         await maybe_maintain_wal(self.bot, self.bot.db)
+        # Once-daily HP proof line; date-dedup lives inside.
+        await maybe_send_hp_daily_proof(self.bot, self.bot.db)
 
     async def _run_walmart_post_fanout_maintenance(self) -> None:
         """Run bounded retention only when no other fanout owner is active."""

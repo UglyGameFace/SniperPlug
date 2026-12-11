@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from sniperplug.models.candidate import SourceCandidate
+from sniperplug.services.walmart_comp_trigger import (
+    COMP_TRIGGER_PRIORITY_BONUS,
+    marketplace_comp_trigger,
+)
 from sniperplug.services.walmart_extreme_price_signals import is_priority_extreme_discovery
 from sniperplug.services.product_demand_evidence import assess_product_demand
 from sniperplug.services.product_target_fit import assess_product_target_fit
@@ -767,6 +771,14 @@ def _enrichment_priority(candidate: SourceCandidate, *, min_discount: int) -> fl
         candidate, current_price=current, trusted_reference=reference
     ):
         score += 400.0
+    if marketplace_comp_trigger(candidate) is not None:
+        # A third-party offer on this item sits at a price-error ratio
+        # against the list price while the selected offer does not.
+        # The comp proves nothing by itself; it earns the item the
+        # same exact-detail look an extreme selected offer gets, so
+        # the sibling-offer walk can read every offer on it. This is
+        # scheduling only — all exact proof remains mandatory later.
+        score += COMP_TRIGGER_PRIORITY_BONUS
     if reference is not None:
         discount = _percent_off(current, reference)
         if discount is not None and discount >= max(1, int(min_discount)):

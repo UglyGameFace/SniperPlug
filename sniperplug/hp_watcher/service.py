@@ -25,6 +25,7 @@ from sniperplug.hp_watcher.storage import (
     hp_watcher_counts,
     record_exact_offer,
     set_health_value,
+    sitemap_source_is_quarantined,
     store_offer_failure,
     store_product_identity,
     store_product_page_failure,
@@ -170,7 +171,15 @@ class HPWatcherService:
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - one sitemap cannot stop others.
-                failures += 1
+                # Quarantined sources (never succeeded, failing for a
+                # very long time) still get their daily recheck, but
+                # their failures no longer count into the cycle total:
+                # they are a known-dead listing, not new breakage.
+                if not sitemap_source_is_quarantined(
+                    source.last_success_at,
+                    source.consecutive_failures + 1,
+                ):
+                    failures += 1
                 await complete_sitemap_source(
                     self.db,
                     url=source.url,

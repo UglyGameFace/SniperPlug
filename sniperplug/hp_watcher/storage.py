@@ -14,12 +14,36 @@ OFFER_TABLE = "hp_store_offer_state"
 HISTORY_TABLE = "hp_store_offer_history"
 HEALTH_TABLE = "hp_store_watcher_health"
 
+# A sitemap source that has NEVER succeeded and has failed this many
+# times in a row is quarantined: it is rechecked once a day instead of
+# on the normal refresh cadence, and its failures stop counting into
+# the cycle failure totals (four app/blog/ratings sources sat at
+# 2,181 consecutive HTTP 403/404 failures each on 2026-12-12, keeping
+# every cycle's failure count permanently non-zero). Sources that have
+# succeeded at least once are never quarantined by this rule.
+SITEMAP_QUARANTINE_FAILURE_THRESHOLD = 100
+SITEMAP_QUARANTINE_REFRESH_MINUTES = 24 * 60
+
+
+def sitemap_source_is_quarantined(
+    last_success_at: str | None,
+    consecutive_failures: int,
+) -> bool:
+    """True when a source has never succeeded and has failed at least
+    ``SITEMAP_QUARANTINE_FAILURE_THRESHOLD`` times in a row."""
+
+    if str(last_success_at or "").strip():
+        return False
+    return int(consecutive_failures or 0) >= SITEMAP_QUARANTINE_FAILURE_THRESHOLD
+
 
 @dataclass(frozen=True)
 class SitemapSource:
     url: str
     etag: str = ""
     last_modified: str = ""
+    last_success_at: str = ""
+    consecutive_failures: int = 0
 
 
 @dataclass(frozen=True)
@@ -200,7 +224,7 @@ async def claim_due_sitemap_sources(
     conn = db.require_conn()
     cursor = await conn.execute(
         f"""
-        SELECT url, etag, last_modified
+        SELECT url, etag, last_modified, last_success_at, consecutive_failures
         FROM {SITEMAP_TABLE}
         WHERE next_check_at <= ?
         ORDER BY COALESCE(last_success_at, '') ASC, last_seen_at DESC
@@ -213,6 +237,8 @@ async def claim_due_sitemap_sources(
             url=str(_row_get(row, "url", 0) or ""),
             etag=str(_row_get(row, "etag", 1) or ""),
             last_modified=str(_row_get(row, "last_modified", 2) or ""),
+            last_success_at=str(_row_get(row, "last_success_at", 3) or ""),
+            consecutive_failures=int(_row_get(row, "consecutive_failures", 4) or 0),
         )
         for row in await cursor.fetchall()
         if str(_row_get(row, "url", 0) or "")
@@ -233,6 +259,20 @@ async def complete_sitemap_source(
     now_dt = _utc(now)
     next_at = now_dt + timedelta(minutes=max(2, int(refresh_minutes)))
     if error:
+        # A never-successful source crossing the quarantine threshold
+        # with this failure moves to the daily recheck interval.
+        cursor = await conn.execute(
+            f"SELECT last_success_at, consecutive_failures FROM {SITEMAP_TABLE} WHERE url = ?",
+            (url,),
+        )
+        row = await cursor.fetchone()
+        if row is not None and sitemap_source_is_quarantined(
+            _row_get(row, "last_success_at", 0),
+            int(_row_get(row, "consecutive_failures", 1) or 0) + 1,
+        ):
+            next_at = now_dt + timedelta(
+                minutes=SITEMAP_QUARANTINE_REFRESH_MINUTES
+            )
         await conn.execute(
             f"""
             UPDATE {SITEMAP_TABLE}

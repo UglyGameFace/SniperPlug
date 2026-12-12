@@ -81,6 +81,11 @@ PUBLIC_BAR_MIN_PRICE = 25.0
 PUBLIC_BAR_MIN_SAVINGS = 15.0
 PUBLIC_BAR_MIN_DISCOUNT = 50.0
 PUBLIC_BAR_BIG_SAVINGS = 40.0
+# A sub-$25 price survives the price leg only in genuine price-error
+# territory: verified savings of $100+ (e.g. a premium tablet at $1
+# against an $899.99 was-price — a standing end-to-end regression case).
+# Every low-value item behind the owner complaint saved under $15.
+PUBLIC_BAR_GLITCH_SAVINGS = 100.0
 
 _KIDS_APPAREL_SUBJECT = re.compile(
     r"\b(?:kids?|kid'?s|childrens?|toddlers?|baby|babies|infants?|newborns?|"
@@ -122,7 +127,7 @@ def is_kids_apparel_text(text: str) -> bool:
 
 def public_bar_failure(price: float, savings: float, discount: float) -> str | None:
     """Name the public value-bar leg a deal fails, or None when it passes."""
-    if price < PUBLIC_BAR_MIN_PRICE:
+    if price < PUBLIC_BAR_MIN_PRICE and savings < PUBLIC_BAR_GLITCH_SAVINGS:
         return "price"
     if savings < PUBLIC_BAR_MIN_SAVINGS:
         return "savings"

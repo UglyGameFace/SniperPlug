@@ -77,6 +77,16 @@ def test_below_bar_legs() -> None:
     assert (reason(weak_discount, public_value_bar=True) or "").startswith("below_public_value_bar:discount")
 
 
+def test_one_dollar_premium_tablet_glitch_still_posts() -> None:
+    # Standing regression case: a $1 premium tablet against an $899.99
+    # was-price is a genuine price error, not a low-value item. The price
+    # leg yields only when verified savings reach glitch territory.
+    card = make_card('Samsung Galaxy Tab S11 11" 128GB Wi-Fi Tablet', current=1.0, reference=899.99)
+    assert reason(card, public_value_bar=True) is None
+    small = make_card("Sterling Silver Heart Pendant Necklace", current=9.92, reference=29.99)
+    assert (reason(small, public_value_bar=True) or "").startswith("below_public_value_bar:price")
+
+
 def test_bar_passes_substantial_deal() -> None:
     pan = make_card("Blue Diamond 10-Quart Ceramic Nonstick Pot", current=39.97, reference=129.99)
     assert reason(pan, public_value_bar=True) is None

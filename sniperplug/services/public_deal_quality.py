@@ -368,11 +368,38 @@ def direct_product_url(card: Any) -> str:
     return url
 
 
+def cross_retailer_proof_price(card: Any) -> float | None:
+    """Twin price of a live cross-retailer proof attached to the card.
+
+    Owner OR rule (2026-12-12): a post counts as verified when the existing
+    structured proof holds OR a cross-retailer proof exists — another
+    tracked retailer genuinely selling the same product for more, found by
+    a real search at post time (see services/cross_retailer_verify.py).
+    The proof object is duck-typed here so this module never imports the
+    cross-retailer service (which imports from this module).
+    """
+
+    proof = getattr(card, "cross_retailer_proof", None)
+    cents = getattr(proof, "twin_price_cents", None)
+    if cents is None:
+        return None
+    try:
+        twin = float(cents) / 100.0
+    except (TypeError, ValueError):
+        return None
+    current = current_price(card)
+    if current is None or twin <= current:
+        return None
+    return twin
+
+
 def has_structured_reference_proof(card: Any) -> bool:
     if reference_price(card) is not None:
         return True
     reference_path = attr_value(card, "api_reference_path", "apiReferencePath", "trustedReferenceSource")
-    return bool(reference_path)
+    if reference_path:
+        return True
+    return cross_retailer_proof_price(card) is not None
 
 
 def display_reference_without_proof(card: Any, *, source_label: str = "") -> bool:
@@ -480,7 +507,10 @@ def public_deal_rejection_reason(
             return bar_reason
     if is_review_or_watchlist(card, source_label=source_label):
         return "review_or_watchlist"
-    if has_low_trust_reference(card, source_label=source_label):
+    # A live cross-retailer proof is independent verification: it satisfies
+    # the owner's OR rule even when the retailer's own reference is
+    # low-trust, because the twin listing was really searched at post time.
+    if has_low_trust_reference(card, source_label=source_label) and cross_retailer_proof_price(card) is None:
         return "low_trust_reference"
     if display_reference_without_proof(card, source_label=source_label):
         return "display_reference_without_structured_proof"
@@ -547,7 +577,10 @@ def prepare_public_deal_candidate(card: Any, *, source_label: str = "", min_disc
     embed = getattr(card, "embed", None)
     if isinstance(embed, discord.Embed) and not any(str(field.name or "") == PUBLIC_DEAL_LANE_FIELD for field in embed.fields):
         lane_label = public_lane_label(lane)
-        proof_copy = "SniperPlug observed price memory" if lane == LANE_PRICE_MEMORY_DROP else "Walmart/API structured math"
+        if cross_retailer_proof_price(card) is not None and reference_price(card) is None:
+            proof_copy = "live cross-retailer price check"
+        else:
+            proof_copy = "SniperPlug observed price memory" if lane == LANE_PRICE_MEMORY_DROP else "Walmart/API structured math"
         embed.add_field(name=PUBLIC_DEAL_LANE_FIELD, value=(f"Posted as **{lane_label}** because {proof_copy} is **{discount:.0f}%**, meeting this server's **{int(min_discount)}%+** public deal threshold. Walmart Cash, OnePay, cart promos, scout leads, marketplace comps, and display-only MSRP text did not bypass this gate."), inline=False)
     return True
 

@@ -31,6 +31,30 @@ RESERVATION_STALE_MINUTES = 20
 _MISSING_ROWCOUNT = object()
 log = logging.getLogger("sniperplug")
 
+# Rejection reasons that mean "this card is unverified", not "this card is
+# bad": the only failures a live cross-retailer proof may cure (owner OR
+# rule, 2026-12-12). Value-bar failures are deliberately absent — the bar
+# runs first and a cross-match never rescues it.
+_PROOF_FAILURE_REASONS = frozenset(
+    {
+        "low_trust_reference",
+        "display_reference_without_structured_proof",
+        "condition_reference_proof_missing",
+    }
+)
+
+
+async def _cross_retailer_proof_safely(db: Any, card: Any) -> Any | None:
+    """Best-effort live cross-retailer proof; failure returns None."""
+
+    try:
+        from sniperplug.services.cross_retailer_verify import cross_retailer_proof
+
+        return await cross_retailer_proof(db, card)
+    except Exception as exc:  # noqa: BLE001 - posting proceeds unchanged
+        log.info("cross-retailer check unavailable: %s", clean_error_text(exc))
+        return None
+
 
 @dataclass(frozen=True)
 class PublicPostResult:
@@ -132,6 +156,7 @@ async def maybe_post_public_deal_cards(
     not_alertable_reasons: list[str] = []
     notes: list[str] = []
     cache_after_posting: list[Any] = []
+    pending_cross_proofs: dict[int, Any] = {}
     if channel_note:
         notes.append(channel_note)
 
@@ -198,6 +223,30 @@ async def maybe_post_public_deal_cards(
                 min_discount=min_public_discount,
                 public_value_bar=public_value_bar,
             )
+            # Owner OR rule (2026-12-12): a card that fails ONLY on proof
+            # grounds gets one live cross-retailer check (Target + HP
+            # lanes). A genuine same-product listing elsewhere at a higher
+            # price is verification; anything else leaves the original
+            # rejection untouched. The value bar runs first inside the
+            # rejection reason and is never rescued by a cross-match: a
+            # bar failure (kids apparel, consumable, price/savings/
+            # discount legs, missing prices) is not a proof failure, so
+            # no search is ever made for a bar-failing card.
+            if quality_reason is not None and public_value_bar and quality_reason in _PROOF_FAILURE_REASONS:
+                proof = await _cross_retailer_proof_safely(db, card)
+                if proof is not None:
+                    from sniperplug.services.cross_retailer_verify import (
+                        apply_cross_retailer_proof,
+                    )
+
+                    apply_cross_retailer_proof(card, proof)
+                    pending_cross_proofs[id(card)] = proof
+                    quality_reason = public_deal_rejection_reason(
+                        card,
+                        source_label=source_label,
+                        min_discount=min_public_discount,
+                        public_value_bar=public_value_bar,
+                    )
             if quality_reason is not None:
                 not_alertable_reasons.append(f"quality:{quality_reason}")
                 skipped_not_alertable += 1
@@ -210,6 +259,18 @@ async def maybe_post_public_deal_cards(
             )
             if not public_ready:
                 not_alertable_reasons.append("quality:prepare_failed_after_pass")
+            elif public_value_bar and id(card) not in pending_cross_proofs:
+                # Plug-in point: gate passed, candidate not yet prepared
+                # for sending. One live cross-retailer check; a proof adds
+                # the comparison line to the card, nothing else changes.
+                proof = await _cross_retailer_proof_safely(db, card)
+                if proof is not None:
+                    from sniperplug.services.cross_retailer_verify import (
+                        apply_cross_retailer_proof,
+                    )
+
+                    apply_cross_retailer_proof(card, proof)
+                    pending_cross_proofs[id(card)] = proof
         if not public_ready:
             skipped_not_alertable += 1
             continue
@@ -323,6 +384,16 @@ async def maybe_post_public_deal_cards(
             )
         if not allow_review_scout and not allow_verified_extreme:
             cache_after_posting.append(card)
+        cross_proof = pending_cross_proofs.pop(id(card), None)
+        if cross_proof is not None:
+            try:
+                from sniperplug.services.cross_retailer_verify import (
+                    record_cross_retailer_proof,
+                )
+
+                await record_cross_retailer_proof(db, deal_key=deal_key, proof=cross_proof)
+            except Exception as exc:  # noqa: BLE001 - audit write never blocks delivery
+                notes.append(f"cross-retailer proof record failed: {clean_error_text(exc)}")
         posted += 1
 
     cached_active = 0

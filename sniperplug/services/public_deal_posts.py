@@ -14,6 +14,7 @@ from sniperplug.services.embed_delivery import sanitize_embed
 from sniperplug.services.public_alert_config import get_public_alert_config, set_public_alert_channel_id
 from sniperplug.services.public_posting import channel_is_obfuscated, normalize_retailer_key
 from sniperplug.services.public_deal_quality import (
+    PUBLIC_VALUE_BAR_SOURCE_LABEL,
     is_public_deal_candidate,
     prepare_public_deal_candidate,
     prepare_public_scout_candidate,
@@ -186,10 +187,16 @@ async def maybe_post_public_deal_cards(
             if not public_ready:
                 not_alertable_reasons.append("scout_quality_rejected")
         else:
+            # Owner-approved public value bar (2026-12-12): only the global
+            # catalog autoscan public lane opts in. This is the public
+            # posting boundary, so DM / opt-in delivery (which shares the
+            # fanout ingest gate upstream) is unaffected.
+            public_value_bar = source_label == PUBLIC_VALUE_BAR_SOURCE_LABEL
             quality_reason = public_deal_rejection_reason(
                 card,
                 source_label=source_label,
                 min_discount=min_public_discount,
+                public_value_bar=public_value_bar,
             )
             if quality_reason is not None:
                 not_alertable_reasons.append(f"quality:{quality_reason}")
@@ -199,6 +206,7 @@ async def maybe_post_public_deal_cards(
                 card,
                 source_label=source_label,
                 min_discount=min_public_discount,
+                public_value_bar=public_value_bar,
             )
             if not public_ready:
                 not_alertable_reasons.append("quality:prepare_failed_after_pass")
@@ -605,7 +613,7 @@ async def cache_active_deal_cards(
         if not retailer:
             continue
         try:
-            if not is_public_deal_candidate(card, source_label=source_label, min_discount=min_discount):
+            if not is_public_deal_candidate(card, source_label=source_label, min_discount=min_discount, public_value_bar=source_label == PUBLIC_VALUE_BAR_SOURCE_LABEL):
                 continue
             url = getattr(card, "url", "") or ""
             key = active_cache_key(

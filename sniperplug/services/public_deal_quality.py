@@ -66,6 +66,124 @@ LOW_TRUST_REFERENCE_TERMS = (
     "blocked as low-trust",
     "reference match: blocked",
 )
+# ---------------------------------------------------------------------------
+# Owner-approved public value bar for the global catalog autoscan lane
+# (2026-12-12): public posts from that lane were dominated by $4-$14
+# grocery/cleaning items and kids clothes verified at ~42%+ off with no
+# dollar floor. The bar applies ONLY where a caller opts in with
+# ``public_value_bar=True`` (the public posting boundary for
+# ``global_catalog_autoscan:exact_verified``). DM / opt-in alert lanes and
+# the fanout ingest gate deliberately do not opt in, so members who asked
+# for essentials or kids categories keep receiving their DMs.
+# ---------------------------------------------------------------------------
+PUBLIC_VALUE_BAR_SOURCE_LABEL = "global_catalog_autoscan:exact_verified"
+PUBLIC_BAR_MIN_PRICE = 25.0
+PUBLIC_BAR_MIN_SAVINGS = 15.0
+PUBLIC_BAR_MIN_DISCOUNT = 50.0
+PUBLIC_BAR_BIG_SAVINGS = 40.0
+# A sub-$25 price survives the price leg only in genuine price-error
+# territory: verified savings of $100+ (e.g. a premium tablet at $1
+# against an $899.99 was-price — a standing end-to-end regression case).
+# Every low-value item behind the owner complaint saved under $15.
+PUBLIC_BAR_GLITCH_SAVINGS = 100.0
+
+_KIDS_APPAREL_SUBJECT = re.compile(
+    r"\b(?:kids?|kid'?s|childrens?|toddlers?|baby|babies|infants?|newborns?|"
+    r"girls?|boys?|youth|juvenile|preschool)\b",
+    re.IGNORECASE,
+)
+_KIDS_APPAREL_GARMENT = re.compile(
+    r"\b(?:shirts?|tees?|t-?shirts?|tops?|sleeves?|long\s+sleeve|pajamas?|"
+    r"pjs?|outfits?|dress(?:es)?|hoodies?|pants?|jeans?|shorts?|skirts?|"
+    r"leggings?|rompers?|onesies?|bodysuits?|clothing|apparel|swimwear|"
+    r"jackets?|coats?|sweaters?|blouses?|socks?|underwear|sleepwear|"
+    r"gowns?|jumpsuits?|overalls?)\b",
+    re.IGNORECASE,
+)
+# Garments that are kids clothing by themselves (no adult market), so an
+# explicit toddler/baby subject is not required in the title.
+_KIDS_ONLY_GARMENT = re.compile(
+    r"\b(?:onesies?|rompers?|bodysuits?)\b",
+    re.IGNORECASE,
+)
+
+
+def is_kids_apparel_text(text: str) -> bool:
+    """True for kids/toddler/baby apparel titles (kids toys are not apparel)."""
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return False
+    if _KIDS_ONLY_GARMENT.search(cleaned) and re.search(
+        r"\b(?:baby|babies|toddler|infant|newborn|kids?|child)\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        return True
+    return bool(
+        _KIDS_APPAREL_SUBJECT.search(cleaned)
+        and _KIDS_APPAREL_GARMENT.search(cleaned)
+    )
+
+
+def public_bar_failure(price: float, savings: float, discount: float) -> str | None:
+    """Name the public value-bar leg a deal fails, or None when it passes."""
+    if price < PUBLIC_BAR_MIN_PRICE and savings < PUBLIC_BAR_GLITCH_SAVINGS:
+        return "price"
+    if savings < PUBLIC_BAR_MIN_SAVINGS:
+        return "savings"
+    if discount < PUBLIC_BAR_MIN_DISCOUNT and savings < PUBLIC_BAR_BIG_SAVINGS:
+        return "discount"
+    return None
+
+
+def _card_title_text(card: Any) -> str:
+    parts = [str(getattr(card, "label", "") or "")]
+    embed = getattr(card, "embed", None)
+    if embed is not None:
+        parts.append(str(getattr(embed, "title", "") or ""))
+    return " ".join(parts)
+
+
+def public_value_bar_rejection_reason(card: Any) -> str | None:
+    """Owner-approved bar for global-catalog public posts: kids apparel and
+    consumables never post publicly, and a deal must be worth real money —
+    price >= $25, savings >= $15, and (discount >= 50% or savings >= $40)."""
+    title_text = _card_title_text(card)
+    if is_kids_apparel_text(title_text):
+        return "kids_apparel_not_public"
+    # Reuse the Dec 11 public-extreme consumable classifier (PR #402);
+    # imported lazily so this module stays importable if that module moves.
+    try:
+        from types import SimpleNamespace
+
+        from sniperplug.services.walmart_extreme_price_signals import (
+            is_public_consumable,
+        )
+
+        probe = SimpleNamespace(
+            title=title_text,
+            parent_title="",
+            variant_attributes=variant_attrs(card),
+        )
+        if is_public_consumable(probe):
+            return "consumable_not_public"
+    except Exception:  # noqa: BLE001 - classifier failure must not open the gate
+        return "consumable_check_failed"
+    current = current_price(card)
+    reference = reference_price(card)
+    if current is None or reference is None or reference <= current:
+        return "public_value_bar:missing_prices"
+    savings = reference - current
+    discount = savings / reference * 100 if reference > 0 else 0.0
+    failure = public_bar_failure(current, savings, discount)
+    if failure:
+        return (
+            f"below_public_value_bar:{failure}:"
+            f"price={current:.2f},savings={savings:.2f},discount={discount:.2f}"
+        )
+    return None
+
+
 PUBLIC_SCOUT_VALUE_TERMS = (
     "walmart cash",
     "coupon from api",
@@ -351,10 +469,15 @@ def public_deal_rejection_reason(
     *,
     source_label: str = "",
     min_discount: int = DEFAULT_STARTING_DEAL_PERCENT,
+    public_value_bar: bool = False,
 ) -> str | None:
     jewelry_reason = card_jewelry_rejection_reason(card)
     if jewelry_reason:
         return jewelry_reason
+    if public_value_bar:
+        bar_reason = public_value_bar_rejection_reason(card)
+        if bar_reason:
+            return bar_reason
     if is_review_or_watchlist(card, source_label=source_label):
         return "review_or_watchlist"
     if has_low_trust_reference(card, source_label=source_label):
@@ -397,20 +520,21 @@ def public_deal_rejection_reason(
     return None
 
 
-def has_verified_api_threshold_discount(card: Any, *, source_label: str = "", min_discount: int = DEFAULT_STARTING_DEAL_PERCENT) -> bool:
+def has_verified_api_threshold_discount(card: Any, *, source_label: str = "", min_discount: int = DEFAULT_STARTING_DEAL_PERCENT, public_value_bar: bool = False) -> bool:
     return public_deal_rejection_reason(
         card,
         source_label=source_label,
         min_discount=min_discount,
+        public_value_bar=public_value_bar,
     ) is None
 
 
-def is_public_deal_candidate(card: Any, *, source_label: str = "", min_discount: int = DEFAULT_STARTING_DEAL_PERCENT) -> bool:
-    return has_verified_api_threshold_discount(card, source_label=source_label, min_discount=min_discount)
+def is_public_deal_candidate(card: Any, *, source_label: str = "", min_discount: int = DEFAULT_STARTING_DEAL_PERCENT, public_value_bar: bool = False) -> bool:
+    return has_verified_api_threshold_discount(card, source_label=source_label, min_discount=min_discount, public_value_bar=public_value_bar)
 
 
-def prepare_public_deal_candidate(card: Any, *, source_label: str = "", min_discount: int = DEFAULT_STARTING_DEAL_PERCENT) -> bool:
-    if not is_public_deal_candidate(card, source_label=source_label, min_discount=min_discount):
+def prepare_public_deal_candidate(card: Any, *, source_label: str = "", min_discount: int = DEFAULT_STARTING_DEAL_PERCENT, public_value_bar: bool = False) -> bool:
+    if not is_public_deal_candidate(card, source_label=source_label, min_discount=min_discount, public_value_bar=public_value_bar):
         return False
     discount = structured_discount(card) or 0.0
     lane = normalized_lane(card)
@@ -525,10 +649,10 @@ def prepare_public_scout_candidate(card: Any, *, source_label: str = "", min_sco
     return True
 
 
-def select_public_deal_candidates(cards: list[Any], *, source_label: str = "", min_discount: int = DEFAULT_STARTING_DEAL_PERCENT, limit: int = 5) -> list[Any]:
+def select_public_deal_candidates(cards: list[Any], *, source_label: str = "", min_discount: int = DEFAULT_STARTING_DEAL_PERCENT, limit: int = 5, public_value_bar: bool = False) -> list[Any]:
     selected: list[Any] = []
     for card in cards:
-        if prepare_public_deal_candidate(card, source_label=source_label, min_discount=min_discount):
+        if prepare_public_deal_candidate(card, source_label=source_label, min_discount=min_discount, public_value_bar=public_value_bar):
             selected.append(card)
         if len(selected) >= max(1, int(limit)):
             break

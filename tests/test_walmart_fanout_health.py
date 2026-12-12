@@ -21,10 +21,12 @@ from sniperplug.services.public_alert_config import ensure_public_alert_table
 from sniperplug.services.walmart_fanout_health import (
     FanoutCycleTotals,
     build_outage_alarm_message,
+    canonical_quality_bar_reason,
     evaluate_outage,
     evaluate_outage_snapshot,
     load_fanout_health,
     maybe_send_outage_alarm,
+    quality_bar_rejection_count,
     record_fanout_cycle,
     resolve_owner_user_id,
 )
@@ -508,5 +510,139 @@ def test_resolve_owner_logs_resolved_id_once(monkeypatch, caplog) -> None:
         assert lines == [
             "Resolved bot owner user id 629459300854661120 via application team owner"
         ]
+
+    asyncio.run(run())
+
+
+# ------------------------------------------- public value-bar turn-aways
+# The 2026-12-12 false alarm: PR #404's public value bar correctly
+# rejected every candidate for 3+ hours (toddler fleece robe $6.30,
+# Clorox $5.27, a $5 DVD, a $3.68 shirt) and the alarm DM'd the owner
+# "deal posts look stuck — 36 deals checked, none posted". Quality-bar
+# rejections are the bar working, not an outage.
+
+
+def test_canonical_quality_bar_reason_parses_posting_strings() -> None:
+    assert (
+        canonical_quality_bar_reason(
+            "quality:below_public_value_bar:price:price=6.30,savings=5.20,discount=45.22"
+        )
+        == "below_public_value_bar"
+    )
+    assert (
+        canonical_quality_bar_reason("quality:kids_apparel_not_public")
+        == "kids_apparel_not_public"
+    )
+    assert (
+        canonical_quality_bar_reason("consumable_not_public")
+        == "consumable_not_public"
+    )
+    # The bar could not judge / the classifier errored: NOT quality
+    # rejections, so they stay outage-eligible.
+    assert canonical_quality_bar_reason("quality:public_value_bar:missing_prices") is None
+    assert canonical_quality_bar_reason("quality:consumable_check_failed") is None
+    assert canonical_quality_bar_reason("quality:low_trust_reference") is None
+    assert canonical_quality_bar_reason("live_price_changed") is None
+    assert canonical_quality_bar_reason("") is None
+
+
+def test_quality_bar_rejection_count_sums_only_quality_keys() -> None:
+    counts = {
+        "below_public_value_bar": 20,
+        "kids_apparel_not_public": 9,
+        "consumable_not_public": 7,
+        "original_identity_missing": 4,
+    }
+    assert quality_bar_rejection_count(counts) == 36
+    assert quality_bar_rejection_count(None) == 0
+    assert quality_bar_rejection_count({}) == 0
+
+
+def test_evaluation_quiet_when_every_turnaway_is_a_quality_rejection() -> None:
+    # The exact 2026-12-12 shape: 36 claimed, 0 posts, last post 5h ago,
+    # every turn-away a public value-bar rejection.
+    decision = _snapshot(
+        claimed_in_window=36,
+        reason_counts={
+            "below_public_value_bar": 20,
+            "kids_apparel_not_public": 9,
+            "consumable_not_public": 7,
+        },
+    )
+    assert not decision.should_fire
+    assert decision.quality_rejected_in_window == 36
+    assert "value-bar" in decision.reason
+
+
+def test_evaluation_fires_when_enough_turnaways_are_nonquality() -> None:
+    decision = _snapshot(
+        claimed_in_window=36,
+        reason_counts={
+            "below_public_value_bar": 20,
+            "original_identity_missing": 16,
+        },
+    )
+    assert decision.should_fire
+    assert decision.quality_rejected_in_window == 20
+    # The quality counts still surface in plain words as the top reason
+    # context instead of vanishing or leaking raw keys.
+    message = build_outage_alarm_message(decision)
+    assert "Below the public deal bar (too cheap / not enough saved)" in message
+    assert "below_public_value_bar" not in message
+
+
+def test_evaluation_quiet_when_nonquality_remainder_is_below_floor() -> None:
+    decision = _snapshot(
+        claimed_in_window=36,
+        reason_counts={
+            "below_public_value_bar": 30,
+            "original_identity_missing": 6,
+        },
+    )
+    assert not decision.should_fire
+    assert decision.quality_rejected_in_window == 30
+
+
+def test_recorded_quality_reasons_label_and_suppress_the_alarm() -> None:
+    async def run() -> None:
+        db = await _db()
+        await _enroll_one_guild(db)
+        await record_fanout_cycle(
+            db,
+            FanoutCycleTotals(events_claimed=3, events_processed=3, public_posts=1),
+            now=NOW - timedelta(hours=4),
+        )
+        for hours_ago, claimed in ((2.5, 12), (1.5, 12), (0.5, 12)):
+            await record_fanout_cycle(
+                db,
+                FanoutCycleTotals(
+                    events_claimed=claimed,
+                    events_processed=claimed,
+                    public_posts=0,
+                    skipped_not_alertable=claimed,
+                    quality_bar_reasons={
+                        "below_public_value_bar": claimed - 2,
+                        "kids_apparel_not_public": 1,
+                        "consumable_not_public": 1,
+                    },
+                ),
+                now=NOW - timedelta(hours=hours_ago),
+            )
+        health = await load_fanout_health(db, now=NOW)
+        labels = dict(health.aggregated_reason_counts())
+        assert labels["Below the public deal bar (too cheap / not enough saved)"] == 30
+        assert labels["Kids clothes — not posted publicly"] == 3
+        assert labels["Grocery / cleaning — not posted publicly"] == 3
+        assert "below_public_value_bar" not in health.turnaway_summary()
+
+        decision = await evaluate_outage(db, enrolled_guilds=1, now=NOW)
+        assert not decision.should_fire
+        assert decision.claimed_in_window == 36
+        assert decision.quality_rejected_in_window == 36
+
+        user = FakeUser()
+        assert await maybe_send_outage_alarm(FakeBot(user), db, now=NOW) is False
+        assert user.sent == []
+        await db.conn.close()
 
     asyncio.run(run())

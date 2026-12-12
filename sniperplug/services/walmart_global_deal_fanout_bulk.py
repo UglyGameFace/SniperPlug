@@ -79,6 +79,7 @@ from sniperplug.services.walmart_fanout_decisions import (
 )
 from sniperplug.services.walmart_fanout_health import (
     FanoutCycleTotals,
+    canonical_quality_bar_reason,
     maybe_send_outage_alarm,
     record_fanout_cycle,
 )
@@ -303,6 +304,7 @@ async def _record_fanout_health_safely(
     *,
     events_claimed: int,
     recheck_reasons: Counter[str] | None = None,
+    quality_bar_reasons: Counter[str] | None = None,
 ) -> None:
     """Persist this cycle's fanout health and evaluate the outage alarm.
 
@@ -326,6 +328,7 @@ async def _record_fanout_health_safely(
                 skipped_live_recheck=result.public_skipped_live_recheck,
                 public_errors=result.public_errors,
                 recheck_reasons=dict(recheck_reasons or {}),
+                quality_bar_reasons=dict(quality_bar_reasons or {}),
             ),
         )
         await maybe_send_outage_alarm(bot, db)
@@ -406,6 +409,10 @@ async def fanout_recent_exact_walmart_deals(
             for reason in live_rechecks.values()
             if reason and reason != LIVE_RECHECK_BUDGET_REASON
         )
+        # Public value-bar turn-aways per claimed event (canonical keys),
+        # for the durable fanout health record: the outage alarm must be
+        # able to tell "the bar rejected everything" from "posting broke".
+        quality_bar_reason_counts: Counter[str] = Counter()
         preferences = await list_enabled_dm_deal_alert_preferences(db)
         # Feedback learning is guild-scoped, so it is applied per guild at
         # delivery time (below), not once for the shared card. The tables are
@@ -492,6 +499,7 @@ async def fanout_recent_exact_walmart_deals(
                 continue
             event_errors: list[str] = []
             event_public_posts = 0
+            event_quality_bar_reasons: set[str] = set()
             for guild in guilds:
                 guild_id = int(guild.guild_id)
                 totals["guilds_checked"] += 1
@@ -533,6 +541,10 @@ async def fanout_recent_exact_walmart_deals(
                         fallback_retailer="walmart",
                         min_public_discount=int(threshold),
                     )
+                    for turnaway in getattr(public_result, "not_alertable_reasons", ()) or ():
+                        canonical = canonical_quality_bar_reason(turnaway)
+                        if canonical is not None:
+                            event_quality_bar_reasons.add(canonical)
                     posted = int(public_result.posted)
                     event_public_posts += posted
                     totals["public_posts"] += posted
@@ -610,6 +622,13 @@ async def fanout_recent_exact_walmart_deals(
                         guild_id,
                         event.deal_key,
                     )
+
+            if event_public_posts == 0:
+                # Counted once per claimed event, not per destination,
+                # so the health window's quality total stays comparable
+                # to its claimed total.
+                for canonical in event_quality_bar_reasons:
+                    quality_bar_reason_counts[canonical] += 1
 
             if guilds and event_public_posts == 0:
                 log.info(
@@ -779,6 +798,7 @@ async def fanout_recent_exact_walmart_deals(
             result,
             events_claimed=len(claimed_events),
             recheck_reasons=recheck_reason_counts,
+            quality_bar_reasons=quality_bar_reason_counts,
         )
         return result
 

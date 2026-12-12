@@ -77,6 +77,57 @@ RECHECK_REASON_LABELS: dict[str, str] = {
     "live_provider_unavailable": "Price-check service unavailable",
 }
 
+# Plain-words labels for the owner-approved public value bar's turn-away
+# reasons (computed in public_deal_quality.public_value_bar_rejection_reason,
+# applied at the public posting boundary in public_deal_posts). These are
+# QUALITY rejections — the bar working as designed — not pipeline failures,
+# so the outage evaluation subtracts them before judging whether deals
+# "flowed but none posted" (the 2026-12-12 false alarm: the bar correctly
+# rejected every candidate for 3 hours and the alarm read it as an outage).
+QUALITY_BAR_REASON_LABELS: dict[str, str] = {
+    "below_public_value_bar": "Below the public deal bar (too cheap / not enough saved)",
+    "kids_apparel_not_public": "Kids clothes — not posted publicly",
+    "consumable_not_public": "Grocery / cleaning — not posted publicly",
+}
+
+QUALITY_BAR_REASONS = frozenset(QUALITY_BAR_REASON_LABELS)
+
+# The value bar's reasons share the recheck label map so the health
+# screen and the alarm's top-reason line render them in plain words.
+RECHECK_REASON_LABELS.update(QUALITY_BAR_REASON_LABELS)
+
+
+def canonical_quality_bar_reason(raw: str) -> str | None:
+    """Map a public-posting turn-away string to its canonical quality-bar
+    reason key, or None when it is not a value-bar rejection.
+
+    Accepts the ``quality:<reason>`` strings PublicPostResult carries
+    (e.g. ``quality:below_public_value_bar:price:price=6.30,...``) as well
+    as bare canonical keys. Deliberately NOT quality rejections:
+    ``public_value_bar:missing_prices`` (the bar could not judge the deal)
+    and ``consumable_check_failed`` (the classifier errored) — both stay
+    outage-eligible so a broken bar cannot silence the alarm.
+    """
+
+    text = str(raw or "").strip()
+    if text.startswith("quality:"):
+        text = text[len("quality:"):]
+    for key in QUALITY_BAR_REASONS:
+        if text == key or text.startswith(key + ":"):
+            return key
+    return None
+
+
+def quality_bar_rejection_count(reason_counts: Mapping[str, int] | None) -> int:
+    """How many recorded turn-aways were public value-bar rejections."""
+
+    total = 0
+    for reason, count in (reason_counts or {}).items():
+        if canonical_quality_bar_reason(str(reason)) is not None:
+            total += _as_int(count)
+    return total
+
+
 # Plain-words labels for the other public skip buckets the fanout counts.
 SKIP_BUCKET_LABELS: dict[str, str] = {
     "not_alertable": "Below a server's minimum discount or outside its categories",
@@ -112,6 +163,11 @@ class FanoutCycleTotals:
     skipped_live_recheck: int = 0
     public_errors: int = 0
     recheck_reasons: Mapping[str, int] = field(default_factory=dict)
+    # Public value-bar turn-aways this cycle (canonical keys from
+    # QUALITY_BAR_REASONS), counted per claimed event that posted
+    # nowhere. Persisted merged into recheck_reasons_json — the window
+    # aggregation already sums that map — so no schema change is needed.
+    quality_bar_reasons: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -192,6 +248,7 @@ class OutageEvaluation:
     should_fire: bool = False
     reason: str = ""
     claimed_in_window: int = 0
+    quality_rejected_in_window: int = 0
     posts_in_window: int = 0
     hours_since_post: float | None = None
     last_public_post_at: str = ""
@@ -310,6 +367,10 @@ async def record_fanout_cycle(
             for reason, count in (totals.recheck_reasons or {}).items()
             if int(count or 0) > 0
         }
+        for reason, count in (totals.quality_bar_reasons or {}).items():
+            canonical = canonical_quality_bar_reason(str(reason))
+            if canonical is not None and int(count or 0) > 0:
+                reasons[canonical] = reasons.get(canonical, 0) + int(count or 0)
         await conn.execute(
             f"""
             INSERT INTO {CYCLE_TABLE} (
@@ -520,7 +581,10 @@ def evaluate_outage_snapshot(
     a full outage window (>= OUTAGE_WINDOW_HOURS since the last post, or
     since tracking began when no post has ever been recorded) yet zero
     posts landed, at least one server has public alerts on, and this
-    episode has not already fired (or retried too recently).
+    episode has not already fired (or retried too recently). Claimed
+    deals that were turned away by the public value bar do not count
+    toward the flow floor: a window where the bar correctly rejected
+    everything is a quiet window, not an outage.
     """
 
     top_reason = ""
@@ -536,8 +600,15 @@ def evaluate_outage_snapshot(
     if anchor is not None:
         hours_since_post = max(0.0, (now - anchor).total_seconds() / 3600.0)
 
+    # Quality-bar rejections are the bar working, not a pipeline failure:
+    # only deals turned away for NON-quality reasons (or with no recorded
+    # reason) count toward the outage flow floor. The 2026-12-12 false
+    # alarm claimed 36, every one a correct value-bar rejection.
+    quality_rejected = quality_bar_rejection_count(reason_counts)
+    non_quality_claimed = int(claimed_in_window or 0) - quality_rejected
     base = dict(
         claimed_in_window=int(claimed_in_window or 0),
+        quality_rejected_in_window=int(quality_rejected or 0),
         posts_in_window=int(posts_in_window or 0),
         hours_since_post=hours_since_post,
         last_public_post_at=str(last_public_post_at or ""),
@@ -555,6 +626,11 @@ def evaluate_outage_snapshot(
         return OutageEvaluation(reason="posts landed inside the window", **base)
     if int(claimed_in_window or 0) < OUTAGE_MIN_CLAIMED:
         return OutageEvaluation(reason="not enough deals flowed to judge", **base)
+    if non_quality_claimed < OUTAGE_MIN_CLAIMED:
+        return OutageEvaluation(
+            reason="turn-aways were public value-bar rejections, not an outage",
+            **base,
+        )
     if hours_since_post is None or hours_since_post < OUTAGE_WINDOW_HOURS:
         return OutageEvaluation(reason="outage window not yet full", **base)
     return OutageEvaluation(should_fire=True, reason="outage shape matched", **base)

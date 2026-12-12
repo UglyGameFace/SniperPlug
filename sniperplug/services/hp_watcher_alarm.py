@@ -10,7 +10,16 @@ only recorded that cycles ran. This module watches the failure
   ``ZERO_CLAIM_MINUTES`` while identified products exist, or
 * the newest ``offer_checked_at`` across the catalog is older than
   ``STALE_CHECK_MINUTES`` (nothing is being priced at all), or
-* the watcher reports ``service_status = degraded``.
+* the watcher reports ``service_status = degraded`` AND no cycle has
+  succeeded for over ``DEGRADED_SUSTAINED_MINUTES``.
+
+The degraded leg is deliberately gated on sustained failure: any
+single cycle exception (for example a transient ``database is
+locked`` during a deploy) flips the status to ``degraded`` for one
+cycle, and on 2026-12-12 that alone fired this alarm while pricing
+was landing 280/280 offers with a check 0 minutes old. A degraded
+flag next to a recent successful cycle and fresh price checks is a
+watcher that already recovered, not an outage.
 
 The main bot shares the database with the watcher, so it evaluates this
 on its normal fanout cadence and DMs the bot owner — the same delivery
@@ -43,6 +52,13 @@ HEALTH_TABLE = "hp_store_watcher_health"
 
 ZERO_CLAIM_MINUTES = 10
 STALE_CHECK_MINUTES = 10
+# A degraded status only counts toward the signature when no cycle
+# has succeeded for this long. It sits above the other two legs
+# (10 minutes each) and far above the watcher's normal cycle cadence
+# (a successful cycle lands every loop while it is healthy), so one
+# transient failed cycle can never reach it, while a watcher that is
+# genuinely down crosses it quickly.
+DEGRADED_SUSTAINED_MINUTES = 15
 REMIND_HOURS = 6
 # After a failed DM attempt (Discord hiccup, DMs closed), wait before
 # trying again so a broken alert channel cannot spin every cycle.
@@ -65,6 +81,7 @@ class HPAlarmEvaluation:
     last_cycle_summary: str = ""
     minutes_since_check: float | None = None
     minutes_zero_claim: float | None = None
+    minutes_since_successful_cycle: float | None = None
 
 
 def _utcnow() -> datetime:
@@ -114,6 +131,7 @@ def evaluate_hp_alarm_snapshot(
     last_cycle_summary: str,
     identified_products: int,
     max_offer_checked_at: str,
+    last_successful_cycle_at: str = "",
     zero_claim_since: str,
     alarm_fired: bool,
     alarm_fired_at: str = "",
@@ -143,8 +161,21 @@ def evaluate_hp_alarm_snapshot(
     if zero_since is not None:
         minutes_zero_claim = max(0.0, (now - zero_since).total_seconds() / 60.0)
 
-    if status == "degraded":
-        conditions.append("watcher service status is degraded")
+    minutes_since_successful_cycle: float | None = None
+    last_success = _parse_datetime(last_successful_cycle_at)
+    if last_success is not None:
+        minutes_since_successful_cycle = max(
+            0.0, (now - last_success).total_seconds() / 60.0
+        )
+
+    if status == "degraded" and (
+        minutes_since_successful_cycle is None
+        or minutes_since_successful_cycle > DEGRADED_SUSTAINED_MINUTES
+    ):
+        conditions.append(
+            "watcher service status is degraded and no cycle has "
+            f"succeeded in over {DEGRADED_SUSTAINED_MINUTES} minutes"
+        )
     if identified > 0:
         if minutes_since_check is None or minutes_since_check > STALE_CHECK_MINUTES:
             conditions.append(
@@ -170,6 +201,7 @@ def evaluate_hp_alarm_snapshot(
         last_cycle_summary=str(last_cycle_summary or ""),
         minutes_since_check=minutes_since_check,
         minutes_zero_claim=minutes_zero_claim,
+        minutes_since_successful_cycle=minutes_since_successful_cycle,
     )
     if not active:
         if alarm_fired:
@@ -300,6 +332,9 @@ async def _load_snapshot(db: Any) -> dict[str, Any] | None:
     if not service_status:
         return None
     last_cycle_summary = await _load_health_value(conn, "last_cycle_summary")
+    last_successful_cycle_at = await _load_health_value(
+        conn, "last_successful_cycle_at"
+    )
     identified = 0
     max_checked = ""
     if await _table_exists(conn, PRODUCT_TABLE):
@@ -318,6 +353,7 @@ async def _load_snapshot(db: Any) -> dict[str, Any] | None:
     return {
         "service_status": service_status,
         "last_cycle_summary": last_cycle_summary,
+        "last_successful_cycle_at": last_successful_cycle_at,
         "identified_products": identified,
         "max_offer_checked_at": max_checked,
         "state": state,
@@ -341,7 +377,21 @@ def build_hp_alarm_message(evaluation: HPAlarmEvaluation, *, reminder: bool = Fa
         )
     if evaluation.last_cycle_summary:
         lines.append(f"Latest cycle: `{evaluation.last_cycle_summary}`")
-    lines.append("Deals from HP will not post until the watcher is pricing again.")
+    if (
+        evaluation.minutes_since_check is not None
+        and evaluation.minutes_since_check <= STALE_CHECK_MINUTES
+    ):
+        # Pricing is demonstrably landing right now; the fired
+        # condition is something else (a sustained cycle failure or a
+        # zero-claim stretch), so do not claim pricing stopped.
+        lines.append(
+            "Price checks are still landing, so HP deals can still post — "
+            "the condition above is what needs attention."
+        )
+    else:
+        lines.append(
+            "Deals from HP will not post until the watcher is pricing again."
+        )
     return "\n".join(lines)
 
 
@@ -412,6 +462,7 @@ async def maybe_send_hp_watcher_alarm(
             last_cycle_summary=snapshot["last_cycle_summary"],
             identified_products=snapshot["identified_products"],
             max_offer_checked_at=snapshot["max_offer_checked_at"],
+            last_successful_cycle_at=snapshot.get("last_successful_cycle_at", ""),
             zero_claim_since=zero_claim_since,
             alarm_fired=bool(state.get("alarm_fired")),
             alarm_fired_at=str(state.get("alarm_fired_at") or ""),

@@ -12,6 +12,7 @@ from sniperplug.hp_watcher.storage import (
 )
 from sniperplug.services.hp_watcher_alarm import (
     STATE_TABLE,
+    build_hp_alarm_message,
     evaluate_hp_alarm_snapshot,
     maybe_send_hp_watcher_alarm,
     parse_cycle_requested,
@@ -26,6 +27,7 @@ def _evaluate(**overrides):
         last_cycle_summary="HP watcher cycle: offers=76/80 offer_failures=0 events=0",
         identified_products=4182,
         max_offer_checked_at=(NOW - timedelta(minutes=1)).isoformat(),
+        last_successful_cycle_at=(NOW - timedelta(minutes=1)).isoformat(),
         zero_claim_since="",
         alarm_fired=False,
         alarm_fired_at="",
@@ -76,10 +78,64 @@ def test_stale_offer_checks_fire() -> None:
     assert any("price-checked" in condition for condition in evaluation.conditions)
 
 
-def test_degraded_status_fires_immediately() -> None:
-    evaluation = _evaluate(service_status="degraded")
+def test_degraded_with_recent_successful_cycle_does_not_fire() -> None:
+    """The 2026-12-12 incident, mirrored: one cycle died on a
+    transient database lock and flipped the status to degraded while
+    pricing was landing fine (check 0-1 minutes old, previous cycle
+    successful a minute earlier). That must not fire."""
+
+    evaluation = _evaluate(
+        service_status="degraded",
+        max_offer_checked_at=NOW.isoformat(),
+        last_successful_cycle_at=(NOW - timedelta(minutes=1)).isoformat(),
+        last_cycle_summary=(
+            "HP watcher cycle: sitemaps=1 failures=1 offers=280/280 "
+            "offer_failures=0 events=0"
+        ),
+    )
+    assert not evaluation.active
+    assert not evaluation.should_fire
+
+
+def test_degraded_sustained_without_successful_cycle_fires() -> None:
+    evaluation = _evaluate(
+        service_status="degraded",
+        last_successful_cycle_at=(NOW - timedelta(minutes=30)).isoformat(),
+    )
     assert evaluation.should_fire
     assert any("degraded" in condition for condition in evaluation.conditions)
+
+
+def test_degraded_with_no_successful_cycle_on_record_fires() -> None:
+    evaluation = _evaluate(
+        service_status="degraded",
+        last_successful_cycle_at="",
+    )
+    assert evaluation.should_fire
+    assert any("degraded" in condition for condition in evaluation.conditions)
+
+
+def test_alarm_message_does_not_claim_pricing_stopped_when_checks_fresh() -> None:
+    """An episode that fires via the zero-claim leg while price
+    checks are fresh must not tell the owner pricing stopped."""
+
+    evaluation = _evaluate(
+        last_cycle_summary="HP watcher cycle: offers=0/0 events=0",
+        zero_claim_since=(NOW - timedelta(minutes=15)).isoformat(),
+    )
+    assert evaluation.should_fire
+    message = build_hp_alarm_message(evaluation)
+    assert "will not post until the watcher is pricing again" not in message
+    assert "Price checks are still landing" in message
+
+
+def test_alarm_message_claims_pricing_stopped_only_when_stale() -> None:
+    evaluation = _evaluate(
+        max_offer_checked_at=(NOW - timedelta(minutes=30)).isoformat(),
+    )
+    assert evaluation.should_fire
+    message = build_hp_alarm_message(evaluation)
+    assert "will not post until the watcher is pricing again" in message
 
 
 def test_no_identified_products_suppresses_claim_triggers() -> None:

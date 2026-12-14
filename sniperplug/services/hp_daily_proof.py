@@ -3,7 +3,8 @@
 The silent-failure alarm (``hp_watcher_alarm``) fires when the watcher
 breaks; this is its quiet counterpart for the days when nothing is
 wrong: one line, once a day (~13:00 UTC), proving the HP hunt is
-actually running — Tier-1 pool size and median recheck age, how many
+actually running — Tier-1 pool size, median recheck age and the count
+of Tier-1 products checked within the last 90 seconds, how many
 catalog SKUs HP's price service still does not price, HP events in the
 last 24 hours, and the watcher status. If this line ever stops
 arriving or its numbers drift, that is visible without anyone having
@@ -38,6 +39,14 @@ SEND_HOUR_UTC = 13
 ATTEMPT_RETRY_MINUTES = 30
 TIER1_FLOOR_CENTS = 100_000
 
+#: A Tier-1 product counts as "fresh" when its last offer check landed
+#: within this window. The median age alone misleads: a snapshot taken
+#: minutes after an HP price-service failure burst (whole batches
+#: failing, products parked on failure backoff) reads like a scanner
+#: slowdown even though the pool recovers to seconds-level ages. The
+#: fresh count shows the split directly.
+TIER1_FRESH_WINDOW_SECONDS = 90.0
+
 #: SKUs covered by the Add-1 page-price watch. That add was stopped on
 #: measured evidence (2026-12-11): HP product pages carry no usable
 #: price for the API-unpriced set — the page's own structured price
@@ -52,6 +61,7 @@ class HPDailyProof:
     service_status: str = ""
     tier1_pool: int = 0
     tier1_median_recheck_seconds: float | None = None
+    tier1_fresh_90s: int = 0
     api_unpriced_skus: int = 0
     page_watch_covered_skus: int = PAGE_WATCH_COVERED_SKUS
     hp_events_24h: int = 0
@@ -66,7 +76,9 @@ class HPDailyProof:
             median_text = f"{self.tier1_median_recheck_seconds / 60.0:.1f}m"
         return (
             f"HP daily: watcher {status} • Tier-1 pool {self.tier1_pool}, "
-            f"median recheck {median_text} • API-unpriced SKUs "
+            f"median recheck {median_text} • Tier-1 fresh "
+            f"{self.tier1_fresh_90s}/{self.tier1_pool} (90s) • "
+            f"API-unpriced SKUs "
             f"{self.api_unpriced_skus} (page watch covers "
             f"{self.page_watch_covered_skus}) • HP events 24h: "
             f"{self.hp_events_24h}"
@@ -177,6 +189,7 @@ async def compute_hp_daily_proof(
     all_skus: set[str] = set()
     tier1_pool = 0
     tier1_ages: list[float] = []
+    tier1_fresh_90s = 0
     for item in rows:
         url = str(_row_get(item, "product_url", 0) or "")
         title = str(_row_get(item, "title", 1) or "")
@@ -193,7 +206,10 @@ async def compute_hp_daily_proof(
         tier1_pool += 1
         checked = _parse_datetime(_row_get(item, "offer_checked_at", 5))
         if checked is not None:
-            tier1_ages.append(max(0.0, (now - checked).total_seconds()))
+            age = max(0.0, (now - checked).total_seconds())
+            tier1_ages.append(age)
+            if age <= TIER1_FRESH_WINDOW_SECONDS:
+                tier1_fresh_90s += 1
 
     events_24h = 0
     if await _table_exists(conn, EVENT_TABLE):
@@ -214,6 +230,7 @@ async def compute_hp_daily_proof(
         tier1_median_recheck_seconds=(
             float(statistics.median(tier1_ages)) if tier1_ages else None
         ),
+        tier1_fresh_90s=tier1_fresh_90s,
         api_unpriced_skus=len(all_skus - priced_skus),
         hp_events_24h=events_24h,
     )

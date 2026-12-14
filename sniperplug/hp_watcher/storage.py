@@ -694,6 +694,60 @@ async def record_exact_offer(
     )
 
 
+#: Default retry backoff after a failed offer check.
+OFFER_FAILURE_RETRY_MINUTES = 15
+
+#: Tier-1 computers retry far sooner after a TRANSIENT failure. HP's
+#: price service fails in bursts (whole batches refused at once,
+#: measured live 2026-12-14: cycles failing 272/272 and 280/280 offers
+#: at 12:52-12:53 UTC); parking every failed Tier-1 product for the
+#: full 15 minutes turned a minutes-long HP burst into a quarter-hour
+#: blind window on the highest-value pool.
+TIER1_TRANSIENT_FAILURE_RETRY_MINUTES = 2
+
+#: Tier-1 value floor, in dollars, matching the price-error service's
+#: ``tier1_min_reference_price`` (and hp_daily_proof's
+#: ``TIER1_FLOOR_CENTS``): value is max(current, reference) price.
+TIER1_FAILURE_FLOOR_DOLLARS = 1000.0
+
+#: The chronic mapping class: HP answered the batch but returned no row
+#: for the claimed entry ID — the product's variant is not the one HP
+#: currently maps to its family ID. Retrying sooner cannot fix a
+#: mapping HP has not rotated, so these keep the long backoff. Both
+#: call sites use this exact message (price_error_service and the base
+#: service's missing-products path).
+CHRONIC_MAPPING_FAILURE_MARKER = (
+    "omitted the exact claimed product identity"
+)
+
+
+def _offer_failure_delay_minutes(
+    error: str,
+    product: CatalogProduct,
+    *,
+    classify: Any,
+) -> int:
+    """Retry delay for one failed product.
+
+    2 minutes only for a Tier-1 computer whose failure is not the
+    chronic mapping class; 15 minutes for everything else (chronic
+    mapping failures at any tier, Tier-2 and background products,
+    plans, and products whose stored value is unknown).
+    """
+
+    if CHRONIC_MAPPING_FAILURE_MARKER in str(error or ""):
+        return OFFER_FAILURE_RETRY_MINUTES
+    value = max(
+        float(product.previous_current_price or 0.0),
+        float(product.previous_reference_price or 0.0),
+    )
+    if value < TIER1_FAILURE_FLOOR_DOLLARS:
+        return OFFER_FAILURE_RETRY_MINUTES
+    if classify(product.title, product.product_url) != "computer":
+        return OFFER_FAILURE_RETRY_MINUTES
+    return TIER1_TRANSIENT_FAILURE_RETRY_MINUTES
+
+
 async def store_offer_failure(
     db: Any,
     *,
@@ -703,7 +757,39 @@ async def store_offer_failure(
 ) -> None:
     conn = db.require_conn()
     now_dt = _utc(now)
-    for product_key in tuple(dict.fromkeys(product_keys)):
+    keys = tuple(dict.fromkeys(product_keys))
+    delays: dict[str, int] = {}
+    if keys and CHRONIC_MAPPING_FAILURE_MARKER not in str(error or ""):
+        # Tier classification lives in price_error_service, which
+        # imports this module — import it lazily at call time (the
+        # codebase's existing pattern for cross-module helpers) instead
+        # of creating an import cycle.
+        from sniperplug.hp_watcher.price_error_service import (
+            classify_hp_product,
+        )
+
+        placeholders = ",".join("?" for _ in keys)
+        cursor = await conn.execute(
+            f"""
+            SELECT product_key, product_url, sku, catalog_entry_id, title,
+                   image_url, current_price_cents, reference_price_cents,
+                   in_stock
+            FROM {PRODUCT_TABLE}
+            WHERE product_key IN ({placeholders})
+            """,
+            keys,
+        )
+        for row in await cursor.fetchall():
+            product = _catalog_product(row)
+            delays[product.product_key] = _offer_failure_delay_minutes(
+                error,
+                product,
+                classify=classify_hp_product,
+            )
+    for product_key in keys:
+        delay_minutes = delays.get(
+            product_key, OFFER_FAILURE_RETRY_MINUTES
+        )
         await conn.execute(
             f"""
             UPDATE {PRODUCT_TABLE}
@@ -714,7 +800,7 @@ async def store_offer_failure(
             """,
             (
                 now_dt.isoformat(),
-                (now_dt + timedelta(minutes=15)).isoformat(),
+                (now_dt + timedelta(minutes=delay_minutes)).isoformat(),
                 _compact(error, 800),
                 product_key,
             ),

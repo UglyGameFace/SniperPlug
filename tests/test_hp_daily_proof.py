@@ -152,13 +152,38 @@ def test_daily_proof_line_composition_from_seeded_data(monkeypatch) -> None:
         assert proof.service_status == "healthy"
         assert proof.tier1_pool == 3
         assert proof.tier1_median_recheck_seconds == 30.0
+        assert proof.tier1_fresh_90s == 3  # all checked 10/30/50s ago
         assert proof.api_unpriced_skus == 2  # BLIND1 + PLAN1 have no offer state
         assert proof.hp_events_24h == 1
         line = proof.line()
         assert line == (
             "HP daily: watcher healthy • Tier-1 pool 3, median recheck 30s • "
+            "Tier-1 fresh 3/3 (90s) • "
             "API-unpriced SKUs 2 (page watch covers 0) • HP events 24h: 1"
         )
+        await conn.close()
+
+    asyncio.run(run())
+
+
+def test_daily_proof_fresh_count_separates_burst_snapshot_from_slowdown() -> None:
+    # A snapshot minutes after an HP failure burst: most Tier-1 checks
+    # are minutes old, so the median reads like a slowdown — the fresh
+    # count shows only the still-fresh slice instead of hiding it.
+    async def run() -> None:
+        conn = await aiosqlite.connect(":memory:")
+        conn.row_factory = aiosqlite.Row
+        db = FakeDatabase(conn)
+        await _seed(db, conn, checked_offsets=(10, 300, 5000))
+
+        proof = await compute_hp_daily_proof(db, now=NOW)
+        assert proof is not None
+        assert proof.tier1_pool == 3
+        assert proof.tier1_median_recheck_seconds == 300.0
+        assert proof.tier1_fresh_90s == 1
+        line = proof.line()
+        assert "median recheck 5.0m" in line
+        assert "Tier-1 fresh 1/3 (90s)" in line
         await conn.close()
 
     asyncio.run(run())

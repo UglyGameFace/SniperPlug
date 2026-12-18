@@ -13,6 +13,11 @@ import aiosqlite
 
 from sniperplug.models.deal import NormalizedDeal, utc_now_iso
 from sniperplug.services.routing import DEFAULT_ROUTE
+from sniperplug.storage.local_sqlite import (
+    is_database_locked_error,
+    locked_events_path_for,
+    record_database_locked_event,
+)
 
 # Catalog batches persist through the bulk helpers below: multi-row
 # statements chunked at this many rows, one commit per batch (owned by the
@@ -362,6 +367,80 @@ class _LibsqlAsyncConnection:
             await asyncio.to_thread(self._close_sync)
 
 
+class _LockedEventConnection:
+    """Capture-only wrapper around the local aiosqlite connection.
+
+    Every runtime (bot, HP watcher, Target watcher, OCR reader) funnels
+    through ``Database.connect`` and then works through the object
+    ``require_conn`` returns, so wrapping that one object sees every
+    statement on the local SQLite file. When sqlite reports "database is
+    locked", the wrapper appends a durable record (see
+    ``storage/local_sqlite.py``) and re-raises the original error
+    untouched — no retry, abort, or cursor behavior changes. All other
+    attribute access delegates to the wrapped connection.
+    """
+
+    _OWN_ATTRS = frozenset({"_conn", "_record_path"})
+
+    def __init__(self, conn: Any, record_path: Path) -> None:
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_record_path", record_path)
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _LockedEventConnection._OWN_ATTRS:
+            raise AttributeError(name)
+        return getattr(object.__getattribute__(self, "_conn"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _LockedEventConnection._OWN_ATTRS:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(object.__getattribute__(self, "_conn"), name, value)
+
+    def _capture(self, operation: str, sql: str | None, exc: Exception) -> None:
+        if is_database_locked_error(exc):
+            record_database_locked_event(
+                object.__getattribute__(self, "_record_path"),
+                operation=operation,
+                sql=sql,
+                exc=exc,
+            )
+
+    async def execute(
+        self, sql: str, params: tuple[Any, ...] | list[Any] | None = None
+    ) -> Any:
+        try:
+            if params is None:
+                return await self._conn.execute(sql)
+            return await self._conn.execute(sql, params)
+        except Exception as exc:
+            self._capture("execute", sql, exc)
+            raise
+
+    async def executemany(
+        self, sql: str, params: Iterable[Any]
+    ) -> Any:
+        try:
+            return await self._conn.executemany(sql, params)
+        except Exception as exc:
+            self._capture("executemany", sql, exc)
+            raise
+
+    async def executescript(self, script: str) -> Any:
+        try:
+            return await self._conn.executescript(script)
+        except Exception as exc:
+            self._capture("executescript", script, exc)
+            raise
+
+    async def commit(self) -> Any:
+        try:
+            return await self._conn.commit()
+        except Exception as exc:
+            self._capture("commit", None, exc)
+            raise
+
+
 class Database:
     def __init__(self, path: str):
         self.path = path
@@ -402,6 +481,11 @@ class Database:
         await journal_cursor.fetchall()
         await self.conn.execute("PRAGMA foreign_keys=ON;")
         await self.conn.commit()
+        # From here on every statement funnels through the capture wrapper
+        # so a "database is locked" failure leaves a durable record.
+        self.conn = _LockedEventConnection(
+            self.conn, locked_events_path_for(db_path)
+        )
 
     async def close(self) -> None:
         if self.conn:

@@ -140,7 +140,7 @@ def test_setup_is_durable_on_permanent_panel_with_private_backup() -> None:
     private_button = next(
         item for item in private_view.children if getattr(item, "custom_id", None) == GUIDE_ENABLE_HERE_ID
     )
-    assert private_button.label == "Use This Channel for Alerts"
+    assert private_button.label == "Use This Channel"
 
     panel = MovieGuidePanelView(None)  # type: ignore[arg-type]
     durable_button = next(

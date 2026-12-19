@@ -184,7 +184,7 @@ async def test_clear_needs_two_taps_then_empties():
         first = _FakeInteraction()
         await view._on_clear_list(first)
         # First tap only arms the button.
-        assert view.clear_button.label == "Tap again to clear your whole list"
+        assert view.clear_button.label == "Tap again to clear"
         assert len(await list_dm_list_items(db, USER_ID)) == 3
         second = _FakeInteraction()
         await view._on_clear_list(second)

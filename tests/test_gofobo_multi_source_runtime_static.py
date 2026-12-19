@@ -47,7 +47,7 @@ def test_gofobo_local_screenings_are_deliverable_without_fake_codes() -> None:
 
 def test_feedback_supports_gofobo_alert_title_and_link_label() -> None:
     assert '"🎬 GOFOBO FREE SCREENING ALERT"' in FEEDBACK
-    assert '"Open official Gofobo screening"' in FEEDBACK
+    assert '"Open Gofobo Screening"' in FEEDBACK
     assert "ZIP" in FEEDBACK
 
 

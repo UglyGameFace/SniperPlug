@@ -307,7 +307,7 @@ class WalmartRecoveryView(discord.ui.View):
         self.add_item(
             WalmartRecoveryActionButton(
                 action="retry",
-                label="Retry current rules",
+                label="Retry Rules",
                 emoji="🔁",
                 style=discord.ButtonStyle.primary,
                 disabled=not item.can_retry_current_rules,
@@ -316,7 +316,7 @@ class WalmartRecoveryView(discord.ui.View):
         self.add_item(
             WalmartRecoveryActionButton(
                 action="override",
-                label="Post once (owner)",
+                label="Post Once",
                 emoji="📣",
                 style=discord.ButtonStyle.danger,
                 disabled=(
@@ -328,7 +328,7 @@ class WalmartRecoveryView(discord.ui.View):
         self.add_item(
             WalmartRecoveryActionButton(
                 action="recheck",
-                label="Recheck exact offer",
+                label="Recheck Offer",
                 emoji="🧪",
                 style=discord.ButtonStyle.secondary,
                 disabled=not item.can_recheck_exact,
@@ -337,7 +337,7 @@ class WalmartRecoveryView(discord.ui.View):
         self.add_item(
             WalmartRecoveryActionButton(
                 action="lead",
-                label="Share as lead (owner)",
+                label="Share as Lead",
                 emoji="🟨",
                 style=discord.ButtonStyle.secondary,
                 disabled=(

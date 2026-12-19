@@ -13,7 +13,7 @@ def test_active_deals_keeps_controls_on_single_page():
 def test_walmart_rows_have_exact_selector_and_page_batch_button():
     assert "class WalmartPageDealSelect" in SOURCE
     assert "Recheck one exact Walmart item on this page" in SOURCE
-    assert 'label="Recheck Walmart on Page"' in SOURCE
+    assert 'label="Recheck Page"' in SOURCE
     assert "page_data.walmart_rows[:BATCH_RECHECK_MAX_ITEMS]" in SOURCE
     assert "BATCH_RECHECK_CONCURRENCY" in SOURCE
     assert "BATCH_RECHECK_TIMEOUT_SECONDS" in SOURCE

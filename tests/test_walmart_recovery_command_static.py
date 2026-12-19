@@ -28,8 +28,8 @@ def test_actual_server_owner_controls_every_bypass_action() -> None:
     assert "requester_is_server_owner" in COG
     assert "Only the actual server owner" in COG
     assert "Confirm recovery action" in COG
-    assert "Post once (owner)" in COG
-    assert "Share as lead (owner)" in COG
+    assert "Post Once" in COG
+    assert "Share as Lead" in COG
 
 
 def test_soft_override_never_bypasses_exact_proof() -> None:

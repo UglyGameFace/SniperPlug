@@ -608,9 +608,9 @@ def official_source_url(drop: MovieTicketDrop) -> str:
 
 def official_offer_button_label(drop: MovieTicketDrop) -> str:
     if drop.source_key == FANDANGO_SOURCE_KEY:
-        return "Open official Fandango offer"
+        return "Open Fandango Offer"
     if drop.source_key == GOFOBO_SOURCE_KEY:
-        return "Open official Gofobo screening"
+        return "Open Gofobo Screening"
     return "Open official Atom offer"
 
 

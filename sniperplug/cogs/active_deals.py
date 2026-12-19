@@ -206,7 +206,7 @@ class ActiveDealsPageView(discord.ui.View):
     async def next_page(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.show_page(interaction, self.page_data.clamped_page + 1)
 
-    @discord.ui.button(label="Recheck Walmart on Page", emoji="🧾", style=discord.ButtonStyle.success, row=0)
+    @discord.ui.button(label="Recheck Page", emoji="🧾", style=discord.ButtonStyle.success, row=0)
     async def recheck_page(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message("Use this inside the server that owns the cache.", ephemeral=True)

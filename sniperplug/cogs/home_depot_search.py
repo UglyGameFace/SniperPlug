@@ -824,7 +824,7 @@ class HdStorePickView(discord.ui.View):
         self.add_item(HdStorePickSelect(self, stores))
 
     @discord.ui.button(
-        label="Just use the ZIP — no store pick",
+        label="Just use the ZIP",
         style=discord.ButtonStyle.secondary,
         row=1,
     )

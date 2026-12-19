@@ -225,7 +225,7 @@ class MovieStatusActionView(discord.ui.View):
         self.cog = cog
 
     @discord.ui.button(
-        label="Use This Channel for Alerts",
+        label="Use This Channel",
         style=discord.ButtonStyle.success,
         emoji="🔔",
         custom_id=GUIDE_ENABLE_HERE_ID,

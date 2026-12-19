@@ -578,7 +578,7 @@ class PresetResultView(discord.ui.View):
     def __init__(self, cards: list[DealCard]):
         super().__init__(timeout=150)
         add_deal_link_buttons(self, cards[:5])
-        self.add_item(discord.ui.Button(label="Run /walmart hunt again for more categories", style=discord.ButtonStyle.secondary, disabled=True, row=4))
+        self.add_item(discord.ui.Button(label="Run /walmart hunt again", style=discord.ButtonStyle.secondary, disabled=True, row=4))
 
 
 class DealSearchControlView(discord.ui.View):

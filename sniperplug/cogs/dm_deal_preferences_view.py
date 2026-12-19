@@ -454,7 +454,7 @@ class DmDealPreferencesView(discord.ui.View):
         self.add_item(what)
 
         quality = discord.ui.Button(
-            label="How good it has to be",
+            label="How good a deal",
             emoji="🎚️",
             style=discord.ButtonStyle.primary,
             row=0,
@@ -519,7 +519,7 @@ class DmDealPreferencesView(discord.ui.View):
             row += 1
 
         products = discord.ui.Button(
-            label=f"Products & brands ({len(self.product_interests)})",
+            label=f"Products ({len(self.product_interests)})",
             emoji="🎯",
             style=discord.ButtonStyle.primary,
             row=row,

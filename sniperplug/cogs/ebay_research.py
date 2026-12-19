@@ -59,7 +59,7 @@ class EbayConsentView(discord.ui.View):
     async def opt_in(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         await self._apply(interaction, True)
 
-    @discord.ui.button(label="Unsubscribe / Opt out", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Opt Out", style=discord.ButtonStyle.danger)
     async def opt_out(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         await self._apply(interaction, False)
 

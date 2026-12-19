@@ -51,9 +51,9 @@ class MovieTicketFeedbackView(discord.ui.View):
         normalized_offer_url = offer_url or ATOM_PROMOTIONS_URL
         lowered_offer_url = normalized_offer_url.lower()
         if "gofobo" in lowered_offer_url:
-            offer_label = "Open official Gofobo screening"
+            offer_label = "Open Gofobo Screening"
         elif "fandango" in lowered_offer_url:
-            offer_label = "Open official Fandango offer"
+            offer_label = "Open Fandango Offer"
         else:
             offer_label = "Open official Atom offer"
         self.add_item(

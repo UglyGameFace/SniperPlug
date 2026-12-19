@@ -45,7 +45,7 @@ PERSONAL_ROUTE_PLAIN_NAMES: dict[str, str] = {
     HOT_DEALS_ROUTE: "Big markdowns",
     COUPON_STACK_ROUTE: "Coupon stacks",
     BUSINESS_ROUTE: "Business & bulk",
-    YMMV_ROUTE: "Might not work for everyone",
+    YMMV_ROUTE: "Might not work",
     DEFAULT_ROUTE: "Everything else",
 }
 

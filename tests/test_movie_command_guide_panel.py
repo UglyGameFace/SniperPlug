@@ -139,7 +139,7 @@ def test_panel_view_is_persistent_and_uses_explicit_action_rows() -> None:
 def test_status_action_view_uses_shared_current_channel_setup() -> None:
     view = MovieStatusActionView(None)  # type: ignore[arg-type]
     button = next(item for item in view.children if getattr(item, "custom_id", None) == GUIDE_ENABLE_HERE_ID)
-    assert button.label == "Use This Channel for Alerts"
+    assert button.label == "Use This Channel"
     assert "await self.cog.enable_alerts_here(interaction)" in COG
     assert "guild_permissions.manage_guild" in COG
     assert "MovieTicketConfig(" in COG

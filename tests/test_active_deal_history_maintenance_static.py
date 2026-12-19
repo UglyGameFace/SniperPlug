@@ -69,4 +69,4 @@ def test_owner_catalog_uses_active_deals_controls_and_keeps_history():
     assert '"active_deals_recheck"' in SURFACE
     assert '"active_deal_recheck"' in SURFACE
     assert '"active_deals_cleanup"' in SURFACE
-    assert "Recheck Walmart on Page" in ACTIVE_DEALS
+    assert "Recheck Page" in ACTIVE_DEALS

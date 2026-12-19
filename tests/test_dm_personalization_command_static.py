@@ -40,7 +40,7 @@ def test_menu_is_three_questions_with_plain_route_toggles() -> None:
     assert 'SCREEN_QUALITY = "quality"' in MENU
     assert 'SCREEN_COUNT = "count"' in MENU
     assert '"What DMs you"' in MENU
-    assert '"How good it has to be"' in MENU
+    assert '"How good a deal"' in MENU
     assert '"How many a day"' in MENU
     assert "personal_route_labels()" in MENU
     assert "summary_sentence()" in MENU

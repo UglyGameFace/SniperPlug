@@ -62,7 +62,7 @@ def test_home_screen_is_three_questions_and_a_summary() -> None:
 
     labels = _buttons(view)
     assert "What DMs you" in labels
-    assert "How good it has to be" in labels
+    assert "How good a deal" in labels
     assert "How many a day" in labels
     embed = view.build_embed()
     assert embed.description == (
@@ -82,7 +82,7 @@ def test_what_screen_has_six_plain_route_toggles() -> None:
         "Big markdowns",
         "Coupon stacks",
         "Business & bulk",
-        "Might not work for everyone",
+        "Might not work",
         "Everything else",
     ):
         assert label in labels

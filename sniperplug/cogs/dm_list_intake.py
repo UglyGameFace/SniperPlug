@@ -609,7 +609,7 @@ class DmListView(discord.ui.View):
             self.add_item(self.select)
 
         self.add_selected_button = discord.ui.Button(
-            label="Add selected to my wishlist",
+            label="Add selected",
             style=discord.ButtonStyle.primary,
             custom_id="dm_list:add_selected",
             disabled=not named,
@@ -618,7 +618,7 @@ class DmListView(discord.ui.View):
         self.add_item(self.add_selected_button)
 
         self.add_all_button = discord.ui.Button(
-            label="Add all matches to my wishlist",
+            label="Add all matches",
             style=discord.ButtonStyle.secondary,
             custom_id="dm_list:add_all",
             disabled=not named,
@@ -1002,7 +1002,7 @@ class DmListView(discord.ui.View):
             return
         if not self._clear_armed:
             self._clear_armed = True
-            self.clear_button.label = "Tap again to clear your whole list"
+            self.clear_button.label = "Tap again to clear"
             await interaction.response.edit_message(view=self)
             return
         db = getattr(self.bot, "db", None)
@@ -1076,8 +1076,8 @@ class DmListPersistentView(discord.ui.View):
         self.add_item(self.select)
 
         buttons = (
-            ("Add selected to my wishlist", discord.ButtonStyle.primary, "dm_list:add_selected", self._on_add_selected),
-            ("Add all matches to my wishlist", discord.ButtonStyle.secondary, "dm_list:add_all", self._on_add_all),
+            ("Add selected", discord.ButtonStyle.primary, "dm_list:add_selected", self._on_add_selected),
+            ("Add all matches", discord.ButtonStyle.secondary, "dm_list:add_all", self._on_add_all),
             ("Check prices now", discord.ButtonStyle.secondary, "dm_list:check", self._on_check),
             ("Remove picked", discord.ButtonStyle.secondary, "dm_list:remove_picked", self._on_remove_picked),
             ("Clear whole list", discord.ButtonStyle.secondary, "dm_list:clear", self._on_clear),

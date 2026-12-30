@@ -824,6 +824,28 @@ async def set_health_value(db: Any, key: str, value: Any, *, now: datetime | Non
     await conn.commit()
 
 
+async def get_health_value(db: Any, key: str) -> str | None:
+    """The stored health value for ``key``, or None when no row exists.
+
+    The None/"" distinction matters: the watcher writes the
+    ``zero_claim_since`` health key on every successful cycle (empty
+    string when the latest cycle claimed offers), so key *presence*
+    is how the alarm tells a watcher-maintained clock from an older
+    watcher build that never wrote one.
+    """
+
+    await ensure_hp_watcher_tables(db)
+    conn = db.require_conn()
+    cursor = await conn.execute(
+        f"SELECT state_value FROM {HEALTH_TABLE} WHERE state_key = ?",
+        (str(key),),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    return str(_row_get(row, "state_value", 0) or "")
+
+
 async def hp_watcher_counts(db: Any) -> dict[str, int]:
     await ensure_hp_watcher_tables(db)
     conn = db.require_conn()

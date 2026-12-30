@@ -6,7 +6,8 @@ zero offers, and the health row kept reading ``healthy`` because health
 only recorded that cycles ran. This module watches the failure
 *signature* instead:
 
-* the latest cycle summary requested **0 offers** for more than
+* the latest cycle summary requested **0 offers** and the
+  watcher-maintained ``zero_claim_since`` health clock is older than
   ``ZERO_CLAIM_MINUTES`` while identified products exist, or
 * the newest ``offer_checked_at`` across the catalog is older than
   ``STALE_CHECK_MINUTES`` (nothing is being priced at all), or
@@ -20,6 +21,21 @@ cycle, and on 2026-12-12 that alone fired this alarm while pricing
 was landing 280/280 offers with a check 0 minutes old. A degraded
 flag next to a recent successful cycle and fresh price checks is a
 watcher that already recovered, not an outage.
+
+The zero-claim clock is maintained by the WATCHER, not by this
+module: the watcher sees every cycle and writes the
+``zero_claim_since`` health key after each successful one (the cycle
+start time when a zero-request stretch begins, empty when the latest
+cycle claimed offers). This module only *reads* that clock when the
+health key exists. The earlier design maintained the clock here,
+from the single latest cycle summary visible at each fanout
+evaluation — non-zero cycles between evaluations were invisible, so
+repeated evaluations landing on normal 0/0 snapshots (nothing due
+that second) accumulated a false 10-minute zero-claim and fired
+while the watcher was claiming hundreds of offers per minute
+(2026-12-15, 2026-12-29). Only when the health key is absent (an
+older watcher build that never wrote it) does this module fall back
+to maintaining the clock from snapshots in its own state table.
 
 The main bot shares the database with the watcher, so it evaluates this
 on its normal fanout cadence and DMs the bot owner — the same delivery
@@ -263,12 +279,28 @@ async def _table_exists(conn: Any, name: str) -> bool:
 
 
 async def _load_health_value(conn: Any, key: str) -> str:
+    value = await _load_health_entry(conn, key)
+    return value if value is not None else ""
+
+
+async def _load_health_entry(conn: Any, key: str) -> str | None:
+    """The health value for ``key``, or None when the key has no row.
+
+    Presence matters for ``zero_claim_since``: the watcher writes
+    that key on every successful cycle (empty string when the latest
+    cycle claimed offers), so an existing row — even an empty one —
+    means the watcher-maintained clock governs, while a missing row
+    means an older watcher build and the snapshot fallback applies.
+    """
+
     cursor = await conn.execute(
         f"SELECT state_value FROM {HEALTH_TABLE} WHERE state_key = ?",
         (key,),
     )
     row = await cursor.fetchone()
-    return str(_row_get(row, "state_value", 0) or "") if row is not None else ""
+    if row is None:
+        return None
+    return str(_row_get(row, "state_value", 0) or "")
 
 
 async def _load_state(conn: Any) -> dict[str, Any]:
@@ -335,6 +367,7 @@ async def _load_snapshot(db: Any) -> dict[str, Any] | None:
     last_successful_cycle_at = await _load_health_value(
         conn, "last_successful_cycle_at"
     )
+    watcher_zero_claim_since = await _load_health_entry(conn, "zero_claim_since")
     identified = 0
     max_checked = ""
     if await _table_exists(conn, PRODUCT_TABLE):
@@ -354,6 +387,7 @@ async def _load_snapshot(db: Any) -> dict[str, Any] | None:
         "service_status": service_status,
         "last_cycle_summary": last_cycle_summary,
         "last_successful_cycle_at": last_successful_cycle_at,
+        "watcher_zero_claim_since": watcher_zero_claim_since,
         "identified_products": identified,
         "max_offer_checked_at": max_checked,
         "state": state,
@@ -446,16 +480,26 @@ async def maybe_send_hp_watcher_alarm(
             return False
         state = snapshot["state"]
 
-        # Maintain the zero-claim clock from the latest cycle summary:
+        # The zero-claim clock comes from the watcher when it
+        # maintains one: the health key exists (possibly empty) on
+        # every build that writes it per cycle, and the watcher sees
+        # every cycle, so its clock cannot miss busy cycles the way
+        # snapshot sampling here did. Fall back to maintaining the
+        # clock from the latest cycle summary in the state table
+        # only when the health key is absent (older watcher build):
         # the first observed zero-request cycle starts it; any cycle
         # that requests offers clears it.
-        requested = parse_cycle_requested(snapshot["last_cycle_summary"])
-        zero_claim_since = str(state.get("zero_claim_since") or "")
-        if requested == 0:
-            if not zero_claim_since:
-                zero_claim_since = moment.isoformat()
-        elif requested is not None:
-            zero_claim_since = ""
+        watcher_zero_claim_since = snapshot.get("watcher_zero_claim_since")
+        if watcher_zero_claim_since is not None:
+            zero_claim_since = str(watcher_zero_claim_since or "")
+        else:
+            requested = parse_cycle_requested(snapshot["last_cycle_summary"])
+            zero_claim_since = str(state.get("zero_claim_since") or "")
+            if requested == 0:
+                if not zero_claim_since:
+                    zero_claim_since = moment.isoformat()
+            elif requested is not None:
+                zero_claim_since = ""
 
         evaluation = evaluate_hp_alarm_snapshot(
             service_status=snapshot["service_status"],
@@ -515,7 +559,9 @@ async def maybe_send_hp_watcher_alarm(
                 log.info("HP watcher recovery note sent to owner")
             return sent
 
-        # No transition: still persist the zero-claim clock maintenance.
+        # No transition: still persist the effective zero-claim clock
+        # (the watcher-maintained value when there is one, otherwise
+        # the snapshot-maintained fallback clock).
         await persist()
         return False
     except Exception:

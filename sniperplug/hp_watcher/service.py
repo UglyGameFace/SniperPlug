@@ -22,6 +22,7 @@ from sniperplug.hp_watcher.storage import (
     claim_products_for_page_refresh,
     complete_sitemap_source,
     ensure_hp_watcher_tables,
+    get_health_value,
     hp_watcher_counts,
     record_exact_offer,
     set_health_value,
@@ -40,6 +41,45 @@ from sniperplug.services.verified_retailer_events import (
 
 
 log = logging.getLogger("sniperplug.hp_watcher")
+
+ZERO_CLAIM_HEALTH_KEY = "zero_claim_since"
+
+
+async def maintain_zero_claim_health(
+    db: Any,
+    *,
+    offers_requested: int,
+    cycle_started: datetime,
+) -> None:
+    """Maintain the ``zero_claim_since`` health clock for one cycle.
+
+    The watcher is the only component that sees EVERY cycle, so it —
+    not the alarm — owns this clock. The alarm evaluates on the main
+    bot's fanout cadence and only ever sees the single latest cycle
+    summary; a 0/0 cycle is normal (nothing was due that second) and
+    busy cycles in between were invisible to it, so an alarm-side
+    clock built from snapshots accumulated false 10-minute
+    zero-claim stretches and DM'd the owner "stuck" while offers were
+    landing hundreds at a time (2026-12-15 and 2026-12-29).
+
+    A cycle that requested offers clears the clock; a zero-request
+    cycle starts it at that cycle's start time, or keeps the existing
+    value when a zero stretch is already running. Best-effort by
+    contract: a failed maintenance write must never kill the loop,
+    so every failure is logged and swallowed here.
+    """
+
+    try:
+        if int(offers_requested or 0) > 0:
+            await set_health_value(db, ZERO_CLAIM_HEALTH_KEY, "")
+            return
+        existing = await get_health_value(db, ZERO_CLAIM_HEALTH_KEY)
+        if not existing:
+            await set_health_value(
+                db, ZERO_CLAIM_HEALTH_KEY, cycle_started.isoformat()
+            )
+    except Exception:  # noqa: BLE001 - health bookkeeping never kills the loop.
+        log.warning("HP watcher zero-claim health maintenance failed safely", exc_info=True)
 
 
 @dataclass(frozen=True)
@@ -86,6 +126,11 @@ class HPWatcherService:
                 started = datetime.now(timezone.utc)
                 try:
                     result = await self.run_cycle(client)
+                    await maintain_zero_claim_health(
+                        self.db,
+                        offers_requested=result.offers_requested,
+                        cycle_started=started,
+                    )
                     await set_health_value(self.db, "service_status", "healthy")
                     await set_health_value(self.db, "last_successful_cycle_at", started.isoformat())
                     await set_health_value(self.db, "last_cycle_summary", result.summary_line())
